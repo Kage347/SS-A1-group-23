@@ -129,8 +129,7 @@ class Suite(PipelineSuite):
               "a pipeline can replace a closed stdin without replacing directory history")
         equal(run('(echo written) > "saved(1)"; (cat) < "saved(1)"'), (b"written\n", b""),
               "file redirection on a group")
-        output, errors = run("((echo nested))", status=2)
-        check(not output and b"nested" in errors, "reject nested groups before starting them")
+        equal(run("((echo nested))"), (b"nested\n", b""), "execute nested groups")
 
     def relative_executable_after_cd(self):
         directory = self.fixture("relative-launch")

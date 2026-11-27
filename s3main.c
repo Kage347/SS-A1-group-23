@@ -158,7 +158,7 @@ static int run_batch(char *line, int *previous_fd)
     StageText stages[MAX_LINE];
     size_t count = 0;
     StageText current = {.text = line};
-    bool inside_group = false;
+    size_t group_depth = 0;
     int status = 0;
     for (char *p = line; ; p++) {
         if (*p == '\'' || *p == '"') {
@@ -170,30 +170,31 @@ static int run_batch(char *line, int *previous_fd)
             continue;
         }
         if (*p == '(') {
-            if (inside_group) {
-                fputs("s3: nested groups are unsupported\n", stderr);
-                return 2;
+            if (group_depth == 0) {
+                if (current.after_group != NULL || p != current.text + strspn(current.text, " \t")) {
+                    fputs("s3: expected a separator before '('\n", stderr);
+                    return 2;
+                }
+                current.text = p + 1;
             }
-            if (current.after_group != NULL || p != current.text + strspn(current.text, " \t")) {
-                fputs("s3: expected a separator before '('\n", stderr);
-                return 2;
-            }
-            current.text = p + 1;
-            inside_group = true;
+            group_depth++;
             continue;
         }
         if (*p == ')') {
-            if (!inside_group) {
+            if (group_depth == 0) {
                 fputs("s3: unexpected ')'\n", stderr);
                 return 2;
             }
-            *p = '\0';
-            current.after_group = p + 1;
-            inside_group = false;
+            group_depth--;
+            if (group_depth == 0) {
+                // Leave inner parentheses intact for the child shell's own parser.
+                *p = '\0';
+                current.after_group = p + 1;
+            }
             continue;
         }
         char separator = *p;
-        if (inside_group) {
+        if (group_depth != 0) {
             if (separator == '\0') {
                 fputs("s3: missing ')'\n", stderr);
                 return 2;
