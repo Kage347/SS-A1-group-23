@@ -74,18 +74,51 @@ void read_command_line(char line[])
     line[strcspn(line, "\n")] = '\0';
 }
 
-// Argument pointers refer to the stage's portion of the input line.
-bool parse_stage(char *text, Stage *stage, bool standalone)
+// Compact each argument in its original storage. run_batch has matched the quotes.
+static void read_arguments(char *input, Stage *stage, bool *has_redirection)
 {
-    bool has_redirection = strpbrk(text, "<>") != NULL;
-    stage->argsc = 0;
-    stage->redirect_index = -1;
-    char *word = strtok(text, " \t");
-    while (word != NULL && stage->argsc < MAX_ARGS - 1) {
+    while (stage->argsc < MAX_ARGS - 1) {
+        input += strspn(input, " \t");
+        if (*input == '\0') {
+            break;
+        }
+        char *word = input;
+        char *out = word;
+        bool quoted = false;
+        while (*input != '\0' && *input != ' ' && *input != '\t') {
+            if (*input == '\'' || *input == '"') {
+                char quote = *input++;
+                quoted = true;
+                while (*input != quote) {
+                    *out++ = *input++;
+                }
+                input++;
+            } else {
+                if (*input == '<' || *input == '>') {
+                    *has_redirection = true;
+                }
+                *out++ = *input++;
+            }
+        }
+        if (*input != '\0') {
+            input++;  // Save the next position before terminating an unquoted word.
+        }
+        *out = '\0';
+        if (!quoted && stage->redirect_index < 0 &&
+            (strcmp(word, "<") == 0 || strcmp(word, ">") == 0 || strcmp(word, ">>") == 0)) {
+            stage->redirect_index = stage->argsc;
+        }
         stage->args[stage->argsc++] = word;
-        word = strtok(NULL, " \t");
     }
     stage->args[stage->argsc] = NULL;
+}
+
+bool parse_stage(char *text, Stage *stage, bool standalone)
+{
+    bool has_redirection = false;
+    stage->argsc = 0;
+    stage->redirect_index = -1;
+    read_arguments(text, stage, &has_redirection);
 
     if (stage->argsc == 0) {
         if (!standalone) {
@@ -107,15 +140,8 @@ bool parse_stage(char *text, Stage *stage, bool standalone)
     if (!has_redirection || (standalone && stage->kind != EXTERNAL_COMMAND)) {
         return true;
     }
-    for (int i = 0; i < stage->argsc; i++) {
-        const char *arg = stage->args[i];
-        if (strcmp(arg, "<") == 0 || strcmp(arg, ">") == 0 || strcmp(arg, ">>") == 0) {
-            if (i == 0 || i + 1 == stage->argsc) {
-                break;
-            }
-            stage->redirect_index = i;
-            return true;
-        }
+    if (stage->redirect_index > 0 && stage->redirect_index + 1 < stage->argsc) {
+        return true;
     }
     fputs("s3: syntax error near redirection symbol\n", stderr);
     return false;

@@ -1,22 +1,5 @@
 #include "s3.h"
 
-static bool parse_pipeline(char *line, Stage stages[], size_t count)
-{
-    for (size_t i = 0; i < count; i++) {
-        char *separator = strchr(line, '|');
-        if (separator != NULL) {
-            *separator = '\0';
-        }
-        if (!parse_stage(line, &stages[i], count == 1)) {
-            return false;
-        }
-        if (separator != NULL) {
-            line = separator + 1;
-        }
-    }
-    return true;
-}
-
 static void wait_for_stages(const Stage stages[], size_t started)
 {
     for (size_t i = 0; i < started; i++) {
@@ -87,20 +70,20 @@ static void launch_pipeline(Stage stages[], size_t count, int previous_fd)
     wait_for_stages(stages, started);
 }
 
-static void run_line(char *line, int *previous_fd)
+static void run_item(char *stage_text[], size_t count, int *previous_fd)
 {
-    size_t count = 1;
-    for (const char *p = line; *p != '\0'; p++) {
-        if (*p == '|') {
-            count++;
-        }
-    }
     Stage *stages = calloc(count, sizeof *stages);
     if (stages == NULL) {
         perror("calloc");
         return;
     }
-    if (parse_pipeline(line, stages, count) && stages[0].argsc > 0) {
+    for (size_t i = 0; i < count; i++) {
+        if (!parse_stage(stage_text[i], &stages[i], count == 1)) {
+            free(stages);
+            return;
+        }
+    }
+    if (stages[0].argsc > 0) {
         if (count == 1 && stages[0].kind == BUILTIN_EXIT) {
             free(stages);
             exit(0);
@@ -114,6 +97,39 @@ static void run_line(char *line, int *previous_fd)
     free(stages);
 }
 
+static void run_batch(char *line, int *previous_fd)
+{
+    // Each stage boundary consumes a character in the bounded input line.
+    char *stage_text[MAX_LINE];
+    size_t count = 0;
+    char *start = line;
+    for (char *p = line; ; p++) {
+        if (*p == '\'' || *p == '"') {
+            p = strchr(p + 1, *p);
+            if (p == NULL) {
+                fputs("s3: unmatched quote\n", stderr);
+                return;
+            }
+            continue;
+        }
+        char separator = *p;
+        if (separator != '|' && separator != ';' && separator != '\0') {
+            continue;
+        }
+        *p = '\0';
+        stage_text[count++] = start;
+        if (separator != '|') {
+            // run_item waits for the entire pipeline before this loop advances.
+            run_item(stage_text, count, previous_fd);
+            count = 0;
+        }
+        if (separator == '\0') {
+            return;
+        }
+        start = p + 1;
+    }
+}
+
 int main(void)
 {
     char line[MAX_LINE];
@@ -122,6 +138,6 @@ int main(void)
     signal(SIGCHLD, SIG_DFL);
     while (1) {
         read_command_line(line);
-        run_line(line, &previous_fd);
+        run_batch(line, &previous_fd);
     }
 }
