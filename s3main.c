@@ -1,20 +1,66 @@
 #include "s3.h"
 
-static void wait_for_stages(const Stage stages[], size_t started)
+static int wait_for_stages(const Stage stages[], size_t started)
 {
+    int last_status = 1;
     for (size_t i = 0; i < started; i++) {
+        int status;
         pid_t result;
         do {
-            result = waitpid(stages[i].pid, NULL, 0);
+            result = waitpid(stages[i].pid, &status, 0);
         } while (result == -1 && errno == EINTR);
         if (result == -1) {
             perror("waitpid");
+        } else if (i + 1 == started) {
+            if (WIFEXITED(status)) {
+                last_status = WEXITSTATUS(status);
+            } else if (WIFSIGNALED(status)) {
+                last_status = 128 + WTERMSIG(status);
+            }
         }
+    }
+    return last_status;
+}
+
+// An early group could spawn grandchildren before a later pipe or fork fails.
+// Hold those pipelines until the parent has successfully created every stage.
+static bool prepare_launch_gate(const Stage stages[], size_t count, int gate[2])
+{
+    for (size_t i = 0; i + 1 < count; i++) {
+        if (stages[i].kind == SUBSHELL) {
+            if (pipe(gate) < 0) {
+                perror("pipe");
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+static void await_launch(const int gate[2])
+{
+    if (gate[0] >= 0) {
+        close(gate[1]);  // Only the parent may hold the writer that signals release by EOF.
+        char byte;
+        ssize_t result;
+        do {
+            result = read(gate[0], &byte, 1);
+        } while (result < 0 && errno == EINTR);
+        if (result < 0) {
+            perror("read");
+            _exit(1);
+        }
+        close(gate[0]);
     }
 }
 
-static void launch_pipeline(Stage stages[], size_t count, int previous_fd)
+static int launch_pipeline(Stage stages[], size_t count, int previous_fd)
 {
+    int gate[2] = {-1, -1};
+    if (!prepare_launch_gate(stages, count, gate)) {
+        return 1;
+    }
     int input = -1;
     size_t started = 0;
     while (started < count) {
@@ -26,13 +72,17 @@ static void launch_pipeline(Stage stages[], size_t count, int previous_fd)
 
         pid_t pid = fork();
         if (pid == 0) {
+            await_launch(gate);
             // An early reader exit should stop a writer even if s3 inherited SIGPIPE ignored.
             signal(SIGPIPE, SIG_DFL);
+            if (next[0] >= 0) {
+                // Close before dup2: this unused end can itself be descriptor 0.
+                close(next[0]);
+            }
             if (input >= 0) {
                 connect_stream(input, STDIN_FILENO);
             }
-            if (next[0] >= 0) {
-                close(next[0]);  // Only the following stage reads from this pipe.
+            if (next[1] >= 0) {
                 connect_stream(next[1], STDOUT_FILENO);
             }
             execute_child(&stages[started], previous_fd);
@@ -67,75 +117,142 @@ static void launch_pipeline(Stage stages[], size_t count, int previous_fd)
         }
     }
     // Start all consumers before waiting: a producer can fill its pipe and block.
-    wait_for_stages(stages, started);
+    if (gate[0] >= 0) {
+        close(gate[0]);
+        close(gate[1]);
+    }
+    int status = wait_for_stages(stages, started);
+    return started == count ? status : 1;
 }
 
-static void run_item(char *stage_text[], size_t count, int *previous_fd)
+static int run_item(StageText stage_text[], size_t count, int *previous_fd)
 {
     Stage *stages = calloc(count, sizeof *stages);
     if (stages == NULL) {
         perror("calloc");
-        return;
+        return 1;
     }
     for (size_t i = 0; i < count; i++) {
         if (!parse_stage(stage_text[i], &stages[i], count == 1)) {
             free(stages);
-            return;
+            return 2;
         }
     }
-    if (stages[0].argsc > 0) {
-        if (count == 1 && stages[0].kind == BUILTIN_EXIT) {
-            free(stages);
-            exit(0);
-        }
-        if (count == 1 && stages[0].kind == BUILTIN_CD) {
-            run_cd(stages[0].args, stages[0].argsc, previous_fd);
-        } else {
-            launch_pipeline(stages, count, *previous_fd);
-        }
+    if (count == 1 && stages[0].kind == BUILTIN_EXIT) {
+        free(stages);
+        exit(0);
+    }
+    int status;
+    if (count == 1 && stages[0].kind == BUILTIN_CD) {
+        status = run_cd(stages[0].args, stages[0].argsc, previous_fd);
+    } else {
+        status = launch_pipeline(stages, count, *previous_fd);
     }
     free(stages);
+    return status;
 }
 
-static void run_batch(char *line, int *previous_fd)
+static int run_batch(char *line, int *previous_fd)
 {
     // Each stage boundary consumes a character in the bounded input line.
-    char *stage_text[MAX_LINE];
+    StageText stages[MAX_LINE];
     size_t count = 0;
-    char *start = line;
+    StageText current = {.text = line};
+    bool inside_group = false;
+    int status = 0;
     for (char *p = line; ; p++) {
         if (*p == '\'' || *p == '"') {
             p = strchr(p + 1, *p);
             if (p == NULL) {
                 fputs("s3: unmatched quote\n", stderr);
-                return;
+                return 2;
             }
             continue;
         }
+        if (*p == '(') {
+            if (inside_group) {
+                fputs("s3: nested groups are unsupported\n", stderr);
+                return 2;
+            }
+            if (current.after_group != NULL || p != current.text + strspn(current.text, " \t")) {
+                fputs("s3: expected a separator before '('\n", stderr);
+                return 2;
+            }
+            current.text = p + 1;
+            inside_group = true;
+            continue;
+        }
+        if (*p == ')') {
+            if (!inside_group) {
+                fputs("s3: unexpected ')'\n", stderr);
+                return 2;
+            }
+            *p = '\0';
+            current.after_group = p + 1;
+            inside_group = false;
+            continue;
+        }
         char separator = *p;
+        if (inside_group) {
+            if (separator == '\0') {
+                fputs("s3: missing ')'\n", stderr);
+                return 2;
+            }
+            continue;  // The child shell will split its own batch and pipelines.
+        }
         if (separator != '|' && separator != ';' && separator != '\0') {
             continue;
         }
         *p = '\0';
-        stage_text[count++] = start;
+        stages[count++] = current;
         if (separator != '|') {
-            // run_item waits for the entire pipeline before this loop advances.
-            run_item(stage_text, count, previous_fd);
+            // Empty semicolon items do not overwrite the last command's status.
+            bool empty = count == 1 && current.after_group == NULL &&
+                         current.text[strspn(current.text, " \t")] == '\0';
+            if (!empty) {
+                status = run_item(stages, count, previous_fd);
+            }
             count = 0;
         }
         if (separator == '\0') {
-            return;
+            return status;
         }
-        start = p + 1;
+        current = (StageText){.text = p + 1};
     }
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
     char line[MAX_LINE];
-    int previous_fd = open_current_directory();
+    int previous_fd;
+    char *command = NULL;
+    if (argc == 4 && strcmp(argv[1], "--subshell") == 0) {
+        if (!restore_history(argv[2], &previous_fd)) {
+            return 2;
+        }
+        command = argv[3];
+    } else {
+        if (argc == 3 && strcmp(argv[1], "-c") == 0) {
+            command = argv[2];
+        } else if (argc != 1) {
+            fputs("usage: s3 [-c command]\n", stderr);
+            return 2;
+        }
+        previous_fd = open_current_directory();
+    }
+    if (!init_shell_executable()) {
+        return 1;
+    }
     // Keep foreground children waitable even if the launching process ignored SIGCHLD.
     signal(SIGCHLD, SIG_DFL);
+    if (command != NULL) {
+        if (strlen(command) >= sizeof line) {
+            fputs("s3: command exceeds input limit\n", stderr);
+            return 2;
+        }
+        // argv is writable. Reading the command here leaves stdin for its first stage.
+        return run_batch(command, &previous_fd);
+    }
     while (1) {
         read_command_line(line);
         run_batch(line, &previous_fd);

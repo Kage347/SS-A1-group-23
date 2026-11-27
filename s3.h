@@ -32,9 +32,14 @@ enum ArgIndex
 };
 
 typedef struct {
+    char *text;
+    char *after_group;  // NULL for an ordinary command, otherwise the text following ')'.
+} StageText;
+
+typedef struct {
     char *args[MAX_ARGS];
     int argsc;
-    enum { EXTERNAL_COMMAND, BUILTIN_CD, BUILTIN_EXIT } kind;
+    enum { EXTERNAL_COMMAND, BUILTIN_CD, BUILTIN_EXIT, SUBSHELL } kind;
     int redirect_index;
     pid_t pid;
 } Stage;
@@ -42,9 +47,11 @@ typedef struct {
 void read_command_line(char line[]);
 void construct_shell_prompt(void);
 int open_current_directory(void);
-void run_cd(char *args[], int argsc, int *previous_fd);
-bool parse_stage(char *text, Stage *stage, bool standalone);
+int run_cd(char *args[], int argsc, int *previous_fd);
+bool parse_stage(StageText input, Stage *stage, bool standalone);
 void connect_stream(int fd, int stream);
+bool init_shell_executable(void);
+bool restore_history(const char *argument, int *previous_fd);
 _Noreturn void execute_child(Stage *stage, int previous_fd);
 
 #endif
