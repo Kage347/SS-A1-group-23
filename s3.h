@@ -46,10 +46,9 @@ typedef struct {
     char *args[MAX_ARGS];
     int argsc;
     struct GlobMatches *matches;  // Owns glob results referenced by args.
-    enum { EXTERNAL_COMMAND, BUILTIN_CD, BUILTIN_EXIT, SUBSHELL } kind;
+    enum { EXTERNAL_COMMAND, BUILTIN_CD, BUILTIN_EXIT, BUILTIN_JOB, SUBSHELL } kind;
     Redirection redirections[2];  // One per stream, in source order.
     size_t redirection_count;
-    pid_t pid;
 } Stage;
 
 void read_command_line(char line[]);

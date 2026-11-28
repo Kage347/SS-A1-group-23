@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "s3.h"
+#include "jobs.h"
 #include <glob.h>
 #include <limits.h>
 
@@ -76,17 +77,31 @@ int run_cd(char *args[], int argsc, int *previous_fd)
 void read_command_line(char line[])
 {
     construct_shell_prompt();
-
-    ///See man page of fgets(...)
-    if (fgets(line, MAX_LINE, stdin) == NULL)
-    {
-        if (feof(stdin)) {
-            exit(EXIT_SUCCESS);
+    size_t length = 0;
+    // Read just this line: the next foreground program may consume the same stdin.
+    while (length + 1 < MAX_LINE) {
+        if (jobs_wait_for_input() < 0) {
+            perror("s3: wait for input");
+            exit(1);
         }
-        perror("fgets failed");
-        exit(1);
+        char byte;
+        ssize_t count = read(STDIN_FILENO, &byte, 1);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("s3: read");
+            exit(1);
+        }
+        if (count == 0 && length == 0) {
+            exit(0);
+        }
+        if (count == 0 || byte == '\n') {
+            break;
+        }
+        line[length++] = byte;
     }
-    line[strcspn(line, "\n")] = '\0';
+    line[length] = '\0';
 }
 
 typedef enum { ARGUMENT, INPUT_FILE, OUTPUT_FILE, APPEND_FILE, INVALID_OPERATOR } WordKind;
@@ -312,6 +327,8 @@ bool expand_stage_arguments(Stage *stage)
         stage->kind = BUILTIN_CD;
     } else if (strcmp(name, "exit") == 0) {
         stage->kind = BUILTIN_EXIT;
+    } else if (strcmp(name, "jobs") == 0 || strcmp(name, "fg") == 0 || strcmp(name, "bg") == 0) {
+        stage->kind = BUILTIN_JOB;
     } else {
         stage->kind = EXTERNAL_COMMAND;
     }
@@ -370,7 +387,11 @@ int run_parent_builtin(Stage *stage, int *previous_fd)
         if (stage->kind == BUILTIN_EXIT) {
             exit(0);
         }
-        status = run_cd(stage->args, stage->argsc, previous_fd);
+        if (stage->kind == BUILTIN_JOB) {
+            status = jobs_builtin(stage->argsc, stage->args);
+        } else {
+            status = run_cd(stage->args, stage->argsc, previous_fd);
+        }
     }
     while (saved > 0) {
         saved--;
@@ -493,6 +514,9 @@ _Noreturn void execute_child(Stage *stage, int previous_fd)
     }
     if (stage->kind == BUILTIN_EXIT) {
         _exit(0);
+    }
+    if (stage->kind == BUILTIN_JOB) {
+        _exit(jobs_builtin(stage->argsc, stage->args));
     }
     execvp(stage->args[0], stage->args);
     fprintf(stderr, "s3: execvp %s: %s\n", stage->args[0], strerror(errno));

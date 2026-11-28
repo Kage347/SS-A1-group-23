@@ -1,13 +1,36 @@
-# s3 · Quote-aware filename globbing
+# s3 · Foreground and background job control
 
-`s3` is a Unix shell written in C for a paired Software Systems assignment at Imperial College London. This personal branch is an AI-written study reference for filename globbing, the second Section 8 extension. The lecturer supplied the scaffold and examples. Hanns Lim implemented the original foreground commands and file redirection. This extension builds on the reviewed AI-written references for directory changes, pipelines, batches, nested subshells and combined input/output redirection. [Assignment §8](https://sarimbaig01.github.io/elec50014/Docs/Assignment1.html#p8) · [Hanns’s implementation](https://github.com/Kage347/SS-A1-group-23/commit/5caf45f4db22727152ff443a6cd8f7b3d04ed9e6) · [Combined-redirection baseline](https://github.com/Kage347/SS-A1-group-23/commit/129ce4b47bf2f66e8c1354b55302d839ebb7efd8)
+`s3` is a Unix shell written in C for a paired Software Systems assignment at Imperial College London. This personal branch is an AI-written study reference for foreground and background job control, built on the reviewed globbing implementation. The lecturer supplied the scaffold and examples. Hanns Lim implemented the original foreground commands and file redirection. The later implementations of directory changes, pipelines, batches, subshells, combined redirection and globbing are also AI-written study references. [Assignment §8](https://sarimbaig01.github.io/elec50014/Docs/Assignment1.html#p8) · [Hanns’s implementation](https://github.com/Kage347/SS-A1-group-23/commit/5caf45f4db22727152ff443a6cd8f7b3d04ed9e6) · [Reviewed globbing baseline](https://github.com/Kage347/SS-A1-group-23/commit/ca28b03c92089f1555b602344493ea06e7295097)
 
-## Build and try it
+## Try job control in a terminal
 
-Start in the checkout on macOS or Linux. The outer single quotes pass the command string intact to `s3 -c`, so the wildcard expansion happens in `s3`.
+From the checkout on macOS or Linux, build and start a fresh interactive shell.
 
 ```sh
-cc -std=c11 -Wall -Wextra -Wpedantic -Werror *.c -o s3
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror s3main.c s3.c jobs.c -o s3
+./s3
+```
+
+1. Type `sleep 60 | cat` and press Enter. Press **Ctrl-Z**. The prompt returns, and `jobs` shows one stopped pipeline. The number in brackets is its job ID.
+2. Type `bg %1`, then `echo ready`. The shell prints `ready` while the pipeline runs. You can also start a new background job directly with `sleep 10 & echo next`.
+3. Type `fg %1` and press **Ctrl-C**. The terminal interrupts the pipeline. At the returned prompt, `echo alive` runs in the original shell.
+
+## Job syntax and lifetime
+
+- An unquoted `&` after a command, group or whole pipeline starts it in the background. It can end the line or separate two items. Foreground items separated by `;` still run in order. A quoted `"&"` is one argument, and an ampersand in a pathname produced by globbing stays in that name.
+- `jobs` lists active jobs with their stable IDs and running or stopped state. A pipeline stays listed while any stage is alive, even if its last stage has exited. Completed jobs are reaped while the interactive shell is idle and disappear from the list.
+- `fg %N` brings job N to the foreground and resumes it if stopped. `bg %N` continues a stopped job while the shell keeps the terminal. With no argument, `fg` selects the active job with the highest ID and `bg` selects the stopped job with the highest ID.
+- The interactive shell assigns one process group to each pipeline. Its nested shells and their commands share that group, so the terminal sends Ctrl-Z and Ctrl-C to the whole foreground job. The shell saves terminal settings when a job stops and restores them when it foregrounds that job. A background job that tries to read the terminal, such as `cat &`, normally stops until you foreground it.
+- In `s3 -c`, piped sessions and nested shells, `&` and `jobs` work with a local job table. The first stage of a background pipeline reads from `/dev/null` unless given an input redirection. `fg` and `bg` require the top-level interactive shell to have a controlling terminal. A background `cd` or `exit` affects only its job.
+- At `exit` or EOF, the shell sends its active jobs `SIGHUP` and `SIGCONT`, so stopped jobs can handle the hangup. It reaps its direct children and kills any that outlast the shutdown grace period. [Job states and terminal handoff](jobs.c)
+
+On macOS 26.1, both Apple `/bin/cat` and Homebrew GNU `gcat` exited with `Interrupted system call` after a background terminal read stopped them and `fg` resumed them. The same Apple `cat` diagnostic occurred under Bash. On that system, `/usr/bin/perl -pe '' &` provides a line copier that continues reading after `fg`. Press Ctrl-D on an empty line to finish.
+
+## Try filename expansion
+
+From the checkout, the outer single quotes pass the command intact to `s3 -c`, so `s3` expands the wildcards.
+
+```sh
 shell="$PWD/s3"
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/s3-glob.XXXXXX")
 touch "$fixture/raw*1.txt" "$fixture/raw*2.txt" "$fixture/rawX1.txt" "$fixture/raw*12.txt"
@@ -63,7 +86,7 @@ To see which shell resumes after an inner `exit`, run this from the checkout aft
 ./s3 -c '((echo inner; exit; echo unreachable); echo outer); echo parent'
 ```
 
-Run `./s3` for an interactive prompt. With `-c`, the command comes from one argument and stdin remains available to its programs. For example, `printf 'final byte' | ./s3 -c 'cat'` writes those ten bytes without adding a prompt or newline. The exit status comes from the final batch item and, for a pipeline, its final stage. An empty item leaves the preceding status intact.
+Run `./s3` for an interactive prompt. With `-c`, the command comes from one argument and stdin remains available to its programs. For example, `printf 'final byte' | ./s3 -c 'cat'` writes those ten bytes without adding a prompt or newline. The exit status of a completed foreground pipeline comes from its final stage. A batch reports the status of its final item, and a successful background launch returns zero immediately. An empty item leaves the preceding status intact.
 
 An unquoted opening parenthesis starts a group at a stage boundary. The parser counts unquoted opening and closing parentheses. When the depth returns to zero, it has found the end of this shell’s group. It preserves the body, including inner parentheses, pipes and semicolons, for the child to parse.
 
@@ -75,9 +98,11 @@ For `yes | (cat) | head -n 1; echo after`, the outer shell starts three stages. 
 
 ## Verify
 
-Use Python 3 and an ordinary user account for the permissions suite. The tests create temporary fixtures. The Task 5 lecturer example needs `tac` or `gtac` on `PATH`.
+Use Python 3 and an ordinary user account for the permissions suite. The tests create temporary fixtures. The job-control terminal suite starts its own controlling PTY and sends the terminal’s stop and interrupt characters. The 13 Task 1–2 checks reconstruct the original audit. The Task 5 lecturer example needs `tac` or `gtac` on `PATH`.
 
 ```sh
+python3 -B tests/task8_jobs_pty.py ./s3
+python3 -B tests/task8_jobs_commands.py ./s3
 python3 -B tests/task8_globbing.py ./s3
 python3 -B tests/task8_redirection.py ./s3
 python3 -B tests/task7_nested.py ./s3
@@ -94,4 +119,4 @@ python3 -B tests/task12_reconstructed.py ./s3
 
 A group occupies one stage. Multiple sibling groups can share a command line. Parentheses inside single or double quotes are literal characters. An empty group does nothing. Unmatched parentheses produce a diagnostic. Nesting depth is limited by the input length and available OS resources. Earlier completed batch items keep their effects.
 
-The command line uses a 1,024-byte buffer, with up to 127 tokens per simple command, including redirection operators and their filenames. After globbing, a simple command may pass up to 127 arguments, counting the command name, fixed arguments and matches together. Exceeding that limit produces a diagnostic before the command opens its redirection files. Leading, repeated and trailing semicolons are allowed. Brace and variable expansion, backslash escape syntax and job control are outside this reference.
+The command line uses a 1,024-byte buffer, with up to 127 tokens per simple command, including redirection operators and their filenames. After globbing, a simple command may pass up to 127 arguments, counting the command name, fixed arguments and matches together. Exceeding that limit produces a diagnostic before the command opens its redirection files. Leading, repeated and trailing semicolons are allowed. Brace and variable expansion, backslash escape syntax and conditional `&&` or `||` execution are outside this reference.

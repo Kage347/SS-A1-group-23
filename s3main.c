@@ -1,135 +1,175 @@
 #include "s3.h"
+#include "jobs.h"
 #include <locale.h>
 
-static int wait_for_stages(const Stage stages[], size_t started)
+// Group leaders must survive until every stage has joined. A non-interactive
+// pipeline also needs a gate if an early subshell could fork before setup fails.
+static bool needs_launch_gate(const Stage stages[], size_t count, bool grouped)
 {
-    int last_status = 1;
-    for (size_t i = 0; i < started; i++) {
-        int status;
-        pid_t result;
-        do {
-            result = waitpid(stages[i].pid, &status, 0);
-        } while (result == -1 && errno == EINTR);
-        if (result == -1) {
-            perror("waitpid");
-        } else if (i + 1 == started) {
-            if (WIFEXITED(status)) {
-                last_status = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                last_status = 128 + WTERMSIG(status);
-            }
-        }
+    if (grouped) {
+        return true;
     }
-    return last_status;
-}
-
-// An early group could spawn grandchildren before a later pipe or fork fails.
-// Hold those pipelines until the parent has successfully created every stage.
-static bool prepare_launch_gate(const Stage stages[], size_t count, int gate[2])
-{
     for (size_t i = 0; i + 1 < count; i++) {
         if (stages[i].kind == SUBSHELL) {
-            if (pipe(gate) < 0) {
-                perror("pipe");
-                return false;
-            }
-            break;
+            return true;
         }
     }
-    return true;
+    return false;
 }
 
-static void await_launch(const int gate[2])
+// EOF means every writer has closed its copy. No signal handler owns these fds.
+static bool wait_for_close(int reader)
 {
-    if (gate[0] >= 0) {
-        close(gate[1]);  // Only the parent may hold the writer that signals release by EOF.
-        char byte;
-        ssize_t result;
-        do {
-            result = read(gate[0], &byte, 1);
-        } while (result < 0 && errno == EINTR);
-        if (result < 0) {
-            perror("read");
+    char byte;
+    ssize_t result;
+    do {
+        result = read(reader, &byte, 1);
+    } while (result < 0 && errno == EINTR);
+    close(reader);
+    if (result < 0) {
+        perror("s3: launch gate");
+    }
+    return result == 0;
+}
+
+typedef struct {
+    int release[2];  // The parent releases every stage after setup.
+    int ready[2];    // Children acknowledge their signal dispositions before any tty handoff.
+} LaunchGate;
+
+static void join_job(pid_t pgid, const LaunchGate *gate)
+{
+    if (pgid >= 0 && setpgid(0, pgid) < 0) {
+        perror("s3: child setpgid");
+        _exit(1);
+    }
+    jobs_child_signals();
+    if (gate->ready[0] >= 0) {
+        close(gate->ready[0]);
+        close(gate->ready[1]);  // We can now receive terminal-generated signals.
+    }
+    if (gate->release[0] >= 0) {
+        close(gate->release[1]);
+        if (!wait_for_close(gate->release[0])) {
             _exit(1);
         }
-        close(gate[0]);
     }
 }
 
-static int launch_pipeline(Stage stages[], size_t count, int previous_fd)
+static _Noreturn void start_stage(Stage *stage, int previous_fd, int input,
+                                  int next[2], bool null_input)
 {
-    int gate[2] = {-1, -1};
-    if (!prepare_launch_gate(stages, count, gate)) {
+    if (next[0] >= 0) {
+        // An unused pipe end can itself be fd 0 if stdin was closed.
+        close(next[0]);
+    }
+    if (null_input) {
+        input = open("/dev/null", O_RDONLY);
+        if (input < 0) {
+            perror("s3: /dev/null");
+            _exit(1);
+        }
+    }
+    if (input >= 0 && !connect_stream(input, STDIN_FILENO)) {
+        _exit(1);
+    }
+    if (next[1] >= 0 && !connect_stream(next[1], STDOUT_FILENO)) {
+        _exit(1);
+    }
+    execute_child(stage, previous_fd);
+}
+
+static int launch_pipeline(Stage stages[], size_t count, int previous_fd,
+                           bool background, const char *command)
+{
+    jobs_reap();
+    bool grouped = jobs_group_pipeline(background);
+    bool null_input = background && !jobs_interactive();
+    LaunchGate gate = {.release = {-1, -1}, .ready = {-1, -1}};
+    if (needs_launch_gate(stages, count, grouped) && pipe(gate.release) < 0) {
+        perror("pipe");
         return 1;
     }
+    if (jobs_interactive() && pipe(gate.ready) < 0) {
+        perror("pipe");
+        close(gate.release[0]);
+        close(gate.release[1]);
+        return 1;
+    }
+    Job *job = jobs_new(command, count);
     int input = -1;
-    size_t started = 0;
-    while (started < count) {
+    pid_t pgid = 0;
+    bool complete = job != NULL;
+    for (size_t i = 0; complete && i < count; i++) {
         int next[2] = {-1, -1};
-        if (started + 1 < count && pipe(next) == -1) {
+        if (i + 1 < count && pipe(next) < 0) {
             perror("pipe");
+            complete = false;
             break;
         }
-
         pid_t pid = fork();
         if (pid == 0) {
-            await_launch(gate);
-            // An early reader exit should stop a writer even if s3 inherited SIGPIPE ignored.
-            signal(SIGPIPE, SIG_DFL);
-            if (next[0] >= 0) {
-                // Close before dup2: this unused end can itself be descriptor 0.
-                close(next[0]);
-            }
-            if (input >= 0 && !connect_stream(input, STDIN_FILENO)) {
-                _exit(1);
-            }
-            if (next[1] >= 0 && !connect_stream(next[1], STDOUT_FILENO)) {
-                _exit(1);
-            }
-            execute_child(&stages[started], previous_fd);
+            join_job(grouped ? pgid : -1, &gate);
+            start_stage(&stages[i], previous_fd, input, next, null_input && i == 0);
         }
-        if (pid == -1) {
+        if (pid < 0) {
             perror("fork");
-            if (next[0] >= 0) {
-                close(next[0]);
-                close(next[1]);
+            complete = false;
+        } else {
+            jobs_add_child(job, pid, stages[i].kind == SUBSHELL);
+            if (grouped) {
+                if (pgid == 0) {
+                    pgid = pid;
+                }
+                // Either side of fork may run first. The gate prevents exec
+                // until the parent has verified the group and handed off the tty.
+                if (setpgid(pid, pgid) < 0) {
+                    perror("s3: setpgid");
+                    complete = false;
+                }
             }
-            break;
         }
-
-        stages[started].pid = pid;
-        started++;
         if (input >= 0) {
             close(input);
         }
         if (next[1] >= 0) {
-            close(next[1]);  // A parent-held writer would keep the next reader from EOF.
+            close(next[1]);  // The parent must not keep a downstream reader from EOF.
         }
-        input = next[0];  // Retain just the read end needed for the next fork.
+        input = next[0];
     }
-
-    if (started < count) {
-        if (input >= 0) {
-            close(input);
+    if (input >= 0) {
+        close(input);
+    }
+    if (gate.release[0] >= 0) {
+        close(gate.release[0]);
+    }
+    if (gate.ready[0] >= 0) {
+        close(gate.ready[1]);
+        if (complete) {
+            // Handing off sooner could discard Ctrl-C or Ctrl-Z in a child
+            // that still has the shell's ignored signal dispositions.
+            complete = wait_for_close(gate.ready[0]);
+        } else {
+            close(gate.ready[0]);
         }
-        // An incomplete pipeline can include a sleeping or blocked child.
-        for (size_t i = 0; i < started; i++) {
-            kill(stages[i].pid, SIGKILL);
+    }
+    if (!complete) {
+        if (job != NULL) {
+            jobs_abort(job, pgid);
         }
+        if (gate.release[1] >= 0) {
+            close(gate.release[1]);
+        }
+        return 1;
     }
-    // Start all consumers before waiting: a producer can fill its pipe and block.
-    if (gate[0] >= 0) {
-        close(gate[0]);
-        close(gate[1]);
-    }
-    int status = wait_for_stages(stages, started);
-    return started == count ? status : 1;
+    return jobs_start(job, pgid, background, &gate.release[1]);
 }
 
 // A NULL history pointer selects syntax checking without execution.
 static int run_batch(char *line, int *previous_fd, StageText scratch[]);
 
-static int run_item(StageText stage_text[], size_t count, int *previous_fd)
+static int run_item(StageText stage_text[], size_t count, int *previous_fd,
+                    bool background, const char *command)
 {
     Stage *stages = calloc(count, sizeof *stages);
     if (stages == NULL) {
@@ -164,10 +204,11 @@ static int run_item(StageText stage_text[], size_t count, int *previous_fd)
         }
     }
     if (status == 0 && previous_fd != NULL) {
-        if (count == 1 && (stages[0].kind == BUILTIN_CD || stages[0].kind == BUILTIN_EXIT)) {
+        if (!background && count == 1 && stages[0].kind != EXTERNAL_COMMAND &&
+            stages[0].kind != SUBSHELL) {
             status = run_parent_builtin(&stages[0], previous_fd);
         } else {
-            status = launch_pipeline(stages, count, *previous_fd);
+            status = launch_pipeline(stages, count, *previous_fd, background, command);
         }
     }
     for (size_t i = 0; i < count; i++) {
@@ -179,6 +220,13 @@ static int run_item(StageText stage_text[], size_t count, int *previous_fd)
 
 static int run_batch(char *line, int *previous_fd, StageText stages[])
 {
+    // Tokenisation writes NULs over separators and quotes. Keep the original
+    // pipeline spelling for the job listing, including any parenthesised stages.
+    char original[MAX_LINE];
+    if (previous_fd != NULL) {
+        strcpy(original, line);
+    }
+    char *item_start = line;
     size_t count = 0;
     StageText current = {.text = line};
     size_t group_depth = 0;
@@ -224,8 +272,12 @@ static int run_batch(char *line, int *previous_fd, StageText stages[])
             }
             continue;  // The child shell will split its own batch and pipelines.
         }
-        if (separator != '|' && separator != ';' && separator != '\0') {
+        if (separator != '|' && separator != ';' && separator != '&' && separator != '\0') {
             continue;
+        }
+        if (separator == '&' && p[1] == '&') {
+            fputs("s3: logical && is unsupported\n", stderr);
+            return 2;
         }
         *p = '\0';
         stages[count++] = current;
@@ -233,13 +285,23 @@ static int run_batch(char *line, int *previous_fd, StageText stages[])
             // Empty semicolon items do not overwrite the last command's status.
             bool empty = count == 1 && current.after_group == NULL &&
                          current.text[strspn(current.text, " \t")] == '\0';
+            if (empty && separator == '&') {
+                fputs("s3: expected a command before '&'\n", stderr);
+                return 2;
+            }
             if (!empty) {
-                status = run_item(stages, count, previous_fd);
+                const char *label = NULL;
+                if (previous_fd != NULL) {
+                    original[p - line] = '\0';
+                    label = &original[item_start - line];
+                }
+                status = run_item(stages, count, previous_fd, separator == '&', label);
                 if (previous_fd == NULL && status != 0) {
                     return status;
                 }
             }
             count = 0;
+            item_start = p + 1;
         }
         if (separator == '\0') {
             return status;
@@ -256,7 +318,8 @@ int main(int argc, char *argv[])
     StageText stages[MAX_LINE];  // Each stage boundary consumes a character in the line.
     int previous_fd;
     char *command = NULL;
-    if (argc == 4 && strcmp(argv[1], "--subshell") == 0) {
+    bool nested = argc == 4 && strcmp(argv[1], "--subshell") == 0;
+    if (nested) {
         if (!restore_history(argv[2], &previous_fd)) {
             return 2;
         }
@@ -273,8 +336,9 @@ int main(int argc, char *argv[])
     if (!init_shell_executable()) {
         return 1;
     }
-    // Keep foreground children waitable even if the launching process ignored SIGCHLD.
-    signal(SIGCHLD, SIG_DFL);
+    if (jobs_init(argc == 1, nested) < 0) {
+        return 1;
+    }
     if (command != NULL) {
         if (strlen(command) >= sizeof line) {
             fputs("s3: command exceeds input limit\n", stderr);
