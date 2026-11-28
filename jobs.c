@@ -51,6 +51,18 @@ static int disposition(int sig, void (*action)(int))
     return sigaction(sig, &sa, NULL);
 }
 
+static int set_terminal_signals(void (*action)(int))
+{
+    const int signals[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
+    for (size_t i = 0; i < sizeof signals / sizeof signals[0]; ++i) {
+        if (disposition(signals[i], action) < 0) {
+            perror("s3: sigaction");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static void wake_on_child(int sig)
 {
     (void)sig;  // waitpid in the shell loop is the sole consumer of status changes.
@@ -248,12 +260,8 @@ static int claim_controlling_terminal(void)
         perror("s3: duplicate terminal");
         return -1;
     }
-    int ignored[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
-    for (size_t i = 0; i < sizeof ignored / sizeof ignored[0]; ++i) {
-        if (disposition(ignored[i], SIG_IGN) < 0) {
-            perror("s3: sigaction");
-            return -1;
-        }
+    if (set_terminal_signals(SIG_IGN) < 0) {
+        return -1;
     }
     shell_group = getpid();
     if (getpgrp() != shell_group && setpgid(0, 0) < 0) {
@@ -307,6 +315,10 @@ int jobs_group_pipeline(int background)
 void jobs_child_signals(void)
 {
     if (tty >= 0) {
+        // Only the interactive shell overrode its caller's terminal signals.
+        if (set_terminal_signals(SIG_DFL) < 0) {
+            _exit(1);
+        }
         close(tty);
         tty = -1;
     }
@@ -316,9 +328,9 @@ void jobs_child_signals(void)
     if (nested_shell) {
         disposition(SIGHUP, SIG_DFL);
     }
-    int defaults[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE, SIGCHLD};
-    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; ++i) {
-        disposition(defaults[i], SIG_DFL);
+    if (disposition(SIGPIPE, SIG_DFL) < 0 || disposition(SIGCHLD, SIG_DFL) < 0) {
+        perror("s3: sigaction");
+        _exit(1);
     }
     sigprocmask(SIG_SETMASK, &wake_mask, NULL);
 }
@@ -413,7 +425,7 @@ static bool has_stopped_members(const Job *job)
     return false;
 }
 
-static int wait_foreground(Job *job, bool just_foregrounded)
+static int wait_foreground(Job *job)
 {
     for (;;) {
         collect_changes();
@@ -430,15 +442,7 @@ static int wait_foreground(Job *job, bool just_foregrounded)
             while (job->members[i].state == DONE) {
                 ++i;
             }
-            int sig = WSTOPSIG(job->members[i].status);
-            // A background read may have raced the fg handoff. Give a late tty
-            // stop one chance to retry now that the group actually owns the tty.
-            if (just_foregrounded && (sig == SIGTTIN || sig == SIGTTOU) &&
-                resume_job(job) == 0) {
-                just_foregrounded = false;
-                continue;
-            }
-            return 128 + sig;
+            return 128 + WSTOPSIG(job->members[i].status);
         }
         // SIGCHLD is blocked while inspecting state. A status change in this gap
         // remains pending and immediately wakes sigsuspend.
@@ -452,6 +456,7 @@ static int foreground(Job *job, int *gate_write)
     int status = 1;
     bool has_shell_modes = false;
     bool has_terminal = false;
+    bool keep_terminal_changes = false;
     if (tty >= 0) {
         has_shell_modes = terminal_modes(&shell_modes, true) == 0;
         if (!has_shell_modes || give_terminal(job->pgid) < 0) {
@@ -463,7 +468,8 @@ static int foreground(Job *job, int *gate_write)
         }
     }
     if (gate_write == NULL) {
-        // fg must own the terminal and restore the job's settings before SIGCONT.
+        // Resume once after the handoff. A subsequent stop belongs to the job
+        // and must be reported, even when its signal is SIGTTIN or SIGTTOU.
         collect_changes();
         if (has_stopped_members(job) && resume_job(job) < 0 && errno != ESRCH) {
             goto reclaim;
@@ -472,7 +478,11 @@ static int foreground(Job *job, int *gate_write)
         close(*gate_write);
         *gate_write = -1;
     }
-    status = wait_foreground(job, gate_write == NULL);
+    status = wait_foreground(job);
+    // A normally completed command can deliberately change tty settings. If fg
+    // installed saved job modes, restore the shell's own settings on return.
+    keep_terminal_changes = has_terminal && !job->has_modes && job_state(job) == DONE &&
+                            WIFEXITED(job->members[job->count - 1].status);
 
 reclaim:
     if (has_terminal) {
@@ -481,7 +491,7 @@ reclaim:
             job->has_modes = terminal_modes(&job->modes, true) == 0;
         }
     }
-    if (has_shell_modes) {
+    if (has_shell_modes && !keep_terminal_changes) {
         terminal_modes(&shell_modes, false);
     }
     if (gate_write != NULL && *gate_write >= 0) {
@@ -489,7 +499,7 @@ reclaim:
         signal_job(job, SIGKILL);
         close(*gate_write);
         *gate_write = -1;
-        wait_foreground(job, false);
+        wait_foreground(job);
     }
     if (job_state(job) == STOPPED && tty >= 0) {
         if (!job->id) {

@@ -20,7 +20,7 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror s3main.c s3.c jobs.c -o s3
 - An unquoted `&` after a command, group or whole pipeline starts it in the background. It can end the line or separate two items. Foreground items separated by `;` still run in order. A quoted `"&"` is one argument, and an ampersand in a pathname produced by globbing stays in that name.
 - `jobs` lists active jobs with their stable IDs and running or stopped state. A pipeline stays listed while any stage is alive, even if its last stage has exited. Completed jobs are reaped while the interactive shell is idle and disappear from the list.
 - `fg %N` brings job N to the foreground and resumes it if stopped. `bg %N` continues a stopped job while the shell keeps the terminal. With no argument, `fg` selects the active job with the highest ID and `bg` selects the stopped job with the highest ID.
-- The interactive shell assigns one process group to each pipeline. Its nested shells and their commands share that group, so the terminal sends Ctrl-Z and Ctrl-C to the whole foreground job. The shell saves terminal settings when a job stops and restores them when it foregrounds that job. A background job that tries to read the terminal, such as `cat &`, normally stops until you foreground it.
+- The interactive shell assigns one process group to each pipeline. Its nested shells and their commands share that group, so the terminal sends Ctrl-Z and Ctrl-C to the whole foreground job. When a job stops, the shell saves its terminal settings for the next `fg` and restores the shell’s own settings at the prompt. A foreground command that completes normally without using saved job settings can leave a deliberate change in effect, as `stty -echo` does. A background job that tries to read the terminal, such as `cat &`, normally stops until you foreground it.
 - In `s3 -c`, piped sessions and nested shells, `&` and `jobs` work with a local job table. The first stage of a background pipeline reads from `/dev/null` unless given an input redirection. `fg` and `bg` require the top-level interactive shell to have a controlling terminal. A background `cd` or `exit` affects only its job.
 - At `exit` or EOF, the shell sends its active jobs `SIGHUP` and `SIGCONT`, so stopped jobs can handle the hangup. It reaps its direct children and kills any that outlast the shutdown grace period. [Job states and terminal handoff](jobs.c)
 
@@ -102,6 +102,7 @@ Use Python 3 and an ordinary user account for the permissions suite. The tests c
 
 ```sh
 python3 -B tests/task8_jobs_pty.py ./s3
+python3 -B tests/task8_partial_stop.py ./s3
 python3 -B tests/task8_jobs_commands.py ./s3
 python3 -B tests/task8_globbing.py ./s3
 python3 -B tests/task8_redirection.py ./s3
