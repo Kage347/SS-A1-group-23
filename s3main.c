@@ -79,11 +79,11 @@ static int launch_pipeline(Stage stages[], size_t count, int previous_fd)
                 // Close before dup2: this unused end can itself be descriptor 0.
                 close(next[0]);
             }
-            if (input >= 0) {
-                connect_stream(input, STDIN_FILENO);
+            if (input >= 0 && !connect_stream(input, STDIN_FILENO)) {
+                _exit(1);
             }
-            if (next[1] >= 0) {
-                connect_stream(next[1], STDOUT_FILENO);
+            if (next[1] >= 0 && !connect_stream(next[1], STDOUT_FILENO)) {
+                _exit(1);
             }
             execute_child(&stages[started], previous_fd);
         }
@@ -125,6 +125,9 @@ static int launch_pipeline(Stage stages[], size_t count, int previous_fd)
     return started == count ? status : 1;
 }
 
+// A NULL history pointer selects syntax checking without execution.
+static int run_batch(char *line, int *previous_fd, StageText scratch[]);
+
 static int run_item(StageText stage_text[], size_t count, int *previous_fd)
 {
     Stage *stages = calloc(count, sizeof *stages);
@@ -132,30 +135,40 @@ static int run_item(StageText stage_text[], size_t count, int *previous_fd)
         perror("calloc");
         return 1;
     }
+    int status = 0;
     for (size_t i = 0; i < count; i++) {
         if (!parse_stage(stage_text[i], &stages[i], count == 1)) {
-            free(stages);
-            return 2;
+            status = 2;
+            break;
         }
     }
-    if (count == 1 && stages[0].kind == BUILTIN_EXIT) {
-        free(stages);
-        exit(0);
+    // A malformed body must not truncate a file on the group or a sibling stage.
+    // All stage boundaries have been consumed, so nested scans can reuse stage_text.
+    for (size_t i = 0; status == 0 && i < count; i++) {
+        if (stages[i].kind == SUBSHELL) {
+            char *body = strdup(stages[i].args[0]);
+            if (body == NULL) {
+                perror("strdup");
+                status = 1;
+            } else {
+                status = run_batch(body, NULL, stage_text);
+                free(body);
+            }
+        }
     }
-    int status;
-    if (count == 1 && stages[0].kind == BUILTIN_CD) {
-        status = run_cd(stages[0].args, stages[0].argsc, previous_fd);
-    } else {
-        status = launch_pipeline(stages, count, *previous_fd);
+    if (status == 0 && previous_fd != NULL) {
+        if (count == 1 && (stages[0].kind == BUILTIN_CD || stages[0].kind == BUILTIN_EXIT)) {
+            status = run_parent_builtin(&stages[0], previous_fd);
+        } else {
+            status = launch_pipeline(stages, count, *previous_fd);
+        }
     }
     free(stages);
     return status;
 }
 
-static int run_batch(char *line, int *previous_fd)
+static int run_batch(char *line, int *previous_fd, StageText stages[])
 {
-    // Each stage boundary consumes a character in the bounded input line.
-    StageText stages[MAX_LINE];
     size_t count = 0;
     StageText current = {.text = line};
     size_t group_depth = 0;
@@ -212,6 +225,9 @@ static int run_batch(char *line, int *previous_fd)
                          current.text[strspn(current.text, " \t")] == '\0';
             if (!empty) {
                 status = run_item(stages, count, previous_fd);
+                if (previous_fd == NULL && status != 0) {
+                    return status;
+                }
             }
             count = 0;
         }
@@ -225,6 +241,7 @@ static int run_batch(char *line, int *previous_fd)
 int main(int argc, char *argv[])
 {
     char line[MAX_LINE];
+    StageText stages[MAX_LINE];  // Each stage boundary consumes a character in the line.
     int previous_fd;
     char *command = NULL;
     if (argc == 4 && strcmp(argv[1], "--subshell") == 0) {
@@ -252,10 +269,10 @@ int main(int argc, char *argv[])
             return 2;
         }
         // argv is writable. Reading the command here leaves stdin for its first stage.
-        return run_batch(command, &previous_fd);
+        return run_batch(command, &previous_fd, stages);
     }
     while (1) {
         read_command_line(line);
-        run_batch(line, &previous_fd);
+        run_batch(line, &previous_fd, stages);
     }
 }

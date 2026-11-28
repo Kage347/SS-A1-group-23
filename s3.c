@@ -88,68 +88,117 @@ void read_command_line(char line[])
     line[strcspn(line, "\n")] = '\0';
 }
 
-// Compact each argument in its original storage. run_batch has matched the quotes.
-static void read_arguments(char *input, Stage *stage, bool *has_redirection)
+typedef enum { ARGUMENT, INPUT_FILE, OUTPUT_FILE, APPEND_FILE, INVALID_OPERATOR } WordKind;
+
+typedef struct {
+    char *text;
+    WordKind kind;
+} Word;
+
+// Remove quotes in place, retaining whether an angle bracket was shell syntax.
+static Word next_word(char **cursor)
 {
-    while (stage->argsc < MAX_ARGS - 1) {
-        input += strspn(input, " \t");
-        if (*input == '\0') {
-            break;
-        }
-        char *word = input;
-        char *out = word;
-        bool quoted = false;
-        while (*input != '\0' && *input != ' ' && *input != '\t') {
-            if (*input == '\'' || *input == '"') {
-                char quote = *input++;
-                quoted = true;
-                while (*input != quote) {
-                    *out++ = *input++;
-                }
-                input++;
-            } else {
-                if (*input == '<' || *input == '>') {
-                    *has_redirection = true;
-                }
+    char *input = *cursor + strspn(*cursor, " \t");
+    if (*input == '\0') {
+        return (Word){NULL, ARGUMENT};
+    }
+    char *word = input;
+    char *out = word;
+    bool has_operator = false;
+    bool quoted = false;
+    while (*input != '\0' && *input != ' ' && *input != '\t') {
+        if (*input == '\'' || *input == '"') {
+            char quote = *input++;
+            quoted = true;
+            while (*input != quote) {  // run_batch has already matched the quotes.
                 *out++ = *input++;
             }
+            input++;
+        } else {
+            if (*input == '<' || *input == '>') {
+                has_operator = true;
+            }
+            *out++ = *input++;
         }
-        if (*input != '\0') {
-            input++;  // Save the next position before terminating an unquoted word.
-        }
-        *out = '\0';
-        if (!quoted && stage->redirect_index < 0 &&
-            (strcmp(word, "<") == 0 || strcmp(word, ">") == 0 || strcmp(word, ">>") == 0)) {
-            stage->redirect_index = stage->argsc;
-        }
-        stage->args[stage->argsc++] = word;
     }
-    stage->args[stage->argsc] = NULL;
+    *cursor = *input == '\0' ? input : input + 1;
+    *out = '\0';
+    WordKind kind = ARGUMENT;
+    if (has_operator) {
+        if (!quoted && strcmp(word, "<") == 0) {
+            kind = INPUT_FILE;
+        } else if (!quoted && strcmp(word, ">") == 0) {
+            kind = OUTPUT_FILE;
+        } else if (!quoted && strcmp(word, ">>") == 0) {
+            kind = APPEND_FILE;
+        } else {
+            kind = INVALID_OPERATOR;
+        }
+    }
+    return (Word){word, kind};
+}
+
+static bool add_redirection(Stage *stage, WordKind kind, Word filename)
+{
+    if (kind == INVALID_OPERATOR || filename.text == NULL || filename.kind != ARGUMENT) {
+        fputs("s3: syntax error: redirection requires a separate operator and filename\n", stderr);
+        return false;
+    }
+    int stream = kind == INPUT_FILE ? STDIN_FILENO : STDOUT_FILENO;
+    for (size_t i = 0; i < stage->redirection_count; i++) {
+        if (stage->redirections[i].stream == stream) {
+            fputs("s3: syntax error: duplicate redirection for the same stream\n", stderr);
+            return false;
+        }
+    }
+    int flags = O_RDONLY;
+    if (stream == STDOUT_FILENO) {
+        flags = O_WRONLY | O_CREAT | (kind == APPEND_FILE ? O_APPEND : O_TRUNC);
+    }
+    stage->redirections[stage->redirection_count++] = (Redirection){filename.text, stream, flags};
+    return true;
 }
 
 bool parse_stage(StageText input, Stage *stage, bool standalone)
 {
-    bool has_redirection = false;
-    stage->argsc = 0;
-    stage->redirect_index = -1;
-    if (input.after_group != NULL) {
+    bool group = input.after_group != NULL;
+    char *cursor = group ? input.after_group : input.text;
+    if (group) {
         stage->kind = SUBSHELL;
-        // Keep the raw body as one string for the new shell's argument mode.
         stage->args[stage->argsc++] = input.text;
-        read_arguments(input.after_group, stage, &has_redirection);
-        if (stage->argsc == 1 || (stage->argsc == 3 && stage->redirect_index == 1)) {
-            return true;
-        }
-        fputs("s3: expected one file redirection or a separator after ')'\n", stderr);
-        return false;
     }
-    read_arguments(input.text, stage, &has_redirection);
 
+    size_t tokens = 0;
+    for (Word word = next_word(&cursor); word.text != NULL; word = next_word(&cursor)) {
+        tokens += word.kind == ARGUMENT ? 1 : 2;
+        if (tokens >= MAX_ARGS) {
+            fputs("s3: too many tokens in command\n", stderr);
+            return false;
+        }
+        if (word.kind != ARGUMENT) {
+            if (!add_redirection(stage, word.kind, next_word(&cursor))) {
+                return false;
+            }
+        } else if (group) {
+            fputs("s3: expected a file redirection or a separator after ')'\n", stderr);
+            return false;
+        } else {
+            stage->args[stage->argsc++] = word.text;
+        }
+    }
+    stage->args[stage->argsc] = NULL;
+    if (group) {
+        return true;
+    }
     if (stage->argsc == 0) {
+        if (stage->redirection_count != 0) {
+            fputs("s3: syntax error: redirection without a command\n", stderr);
+            return false;
+        }
         if (!standalone) {
             fputs("s3: syntax error: empty pipeline stage\n", stderr);
         }
-        return standalone;  // An empty command line just prints another prompt.
+        return standalone;
     }
 
     const char *name = stage->args[0];
@@ -160,50 +209,73 @@ bool parse_stage(StageText input, Stage *stage, bool standalone)
     } else {
         stage->kind = EXTERNAL_COMMAND;
     }
-
-    // Standalone built-ins receive their original arguments, as in Task 3.
-    if (!has_redirection || (standalone && stage->kind != EXTERNAL_COMMAND)) {
-        return true;
-    }
-    if (stage->redirect_index > 0 && stage->redirect_index + 1 < stage->argsc) {
-        return true;
-    }
-    fputs("s3: syntax error near redirection symbol\n", stderr);
-    return false;
+    return true;
 }
 
-// The caller transfers ownership of fd, even when dup2 fails.
-void connect_stream(int fd, int stream)
+// Consume fd even on error. An open or pipe can already have installed it on stream.
+bool connect_stream(int fd, int stream)
 {
     if (fd == stream) {
-        return;
+        return true;
     }
-    if (dup2(fd, stream) < 0) {
+    int result;
+    do {
+        result = dup2(fd, stream);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
         perror("dup2");
-        _exit(1);
     }
     close(fd);
+    return result >= 0;
 }
 
-static void redirect_stage(Stage *stage)
+static bool apply_redirection(const Redirection *redirection)
 {
-    int index = stage->redirect_index;
-    const char *op = stage->args[index];
-    int stream = STDIN_FILENO;
-    int flags = O_RDONLY;
-    if (strcmp(op, "<") != 0) {
-        stream = STDOUT_FILENO;
-        flags = O_WRONLY | O_CREAT;
-        flags |= strcmp(op, ">>") == 0 ? O_APPEND : O_TRUNC;
-    }
-    int fd = open(stage->args[index + 1], flags, 0644);
+    int fd = open(redirection->path, redirection->flags, 0644);
     if (fd < 0) {
-        perror("open");
-        _exit(1);
+        fprintf(stderr, "s3: open: %s: %s\n", redirection->path, strerror(errno));
+        return false;
     }
-    connect_stream(fd, stream);
-    stage->args[index] = NULL;
-    stage->argsc = index;
+    return connect_stream(fd, redirection->stream);
+}
+
+int run_parent_builtin(Stage *stage, int *previous_fd)
+{
+    int backups[2];
+    size_t saved = 0;
+    for (size_t i = 0; i < stage->redirection_count; i++) {
+        const Redirection *redirection = &stage->redirections[i];
+        // Backups must not occupy a closed standard stream.
+        int backup = fcntl(redirection->stream, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (backup < 0 && errno != EBADF) {
+            perror("s3: save stream");
+            break;
+        }
+        if (!apply_redirection(redirection)) {
+            if (backup >= 0) {
+                close(backup);
+            }
+            break;
+        }
+        backups[saved++] = backup;
+    }
+    int status = 1;
+    if (saved == stage->redirection_count) {
+        if (stage->kind == BUILTIN_EXIT) {
+            exit(0);
+        }
+        status = run_cd(stage->args, stage->argsc, previous_fd);
+    }
+    while (saved > 0) {
+        saved--;
+        int stream = stage->redirections[saved].stream;
+        if (backups[saved] < 0) {
+            close(stream);  // This stream was closed on entry.
+        } else if (!connect_stream(backups[saved], stream)) {
+            status = 1;
+        }
+    }
+    return status;
 }
 
 static char *shell_executable;
@@ -302,8 +374,10 @@ bool restore_history(const char *argument, int *previous_fd)
 _Noreturn void execute_child(Stage *stage, int previous_fd)
 {
     // File redirection overrides the pipe connection for that stream.
-    if (stage->redirect_index >= 0) {
-        redirect_stage(stage);
+    for (size_t i = 0; i < stage->redirection_count; i++) {
+        if (!apply_redirection(&stage->redirections[i])) {
+            _exit(1);
+        }
     }
     if (stage->kind == SUBSHELL) {
         exec_subshell(stage->args[0], previous_fd);
