@@ -152,11 +152,21 @@ class Session:
 
     def wait_exit(self):
         def finished():
-            if self.returncode is None:
-                pid, status = os.waitpid(self.pid, os.WNOHANG)
-                if pid:
-                    self.returncode = os.waitstatus_to_exitcode(status)
-            return self.returncode is not None
+            if self.returncode is not None:
+                return True
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.returncode = os.waitstatus_to_exitcode(status)
+                return True
+            # A tty close can drain pending output. Keep reading the echoed exit
+            # line until the slave closes, just as a real terminal emulator does.
+            if self.master >= 0 and select.select([self.master], [], [], 0)[0]:
+                try:
+                    os.read(self.master, 8192)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+            return False
         self.until(finished, "original shell exit")
         return self.returncode
 
@@ -199,9 +209,18 @@ class Session:
                                 os.kill(pid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
-            self.wait_exit()
+            if self.returncode is None:
+                # This PID remains ours until waitpid reaps it, even if libproc
+                # omitted it from the session snapshot during shutdown.
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         finally:
             os.close(self.master)
+            self.master = -1
+            self.wait_exit()
+
 
 def members(t, *names):
     result = []
