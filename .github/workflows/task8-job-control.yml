@@ -1,7 +1,7 @@
-name: Job control and shell regressions
+name: Assignment 1 shell verification
 on:
   push:
-    branches: [reference/ai-task-8-job-control]
+    branches: [reference/ai-task-8-job-control, reference/assignment-1-final]
 permissions:
   contents: read
 jobs:
@@ -20,6 +20,10 @@ jobs:
       - name: Make GNU tac available on macOS
         if: runner.os == 'macOS'
         run: command -v tac || command -v gtac || brew install coreutils
+      - name: Lecturer build and cross-feature smoke test
+        run: |
+          gcc *.c -o s3
+          python3 -B tests/final_smoke.py ./s3
       - name: Strict builds
         run: |
           set -eu
@@ -29,7 +33,12 @@ jobs:
             git archive "$baseline" s3main.c s3.c s3.h | tar -x -C "$RUNNER_TEMP/$baseline"
             (cd "$RUNNER_TEMP/$baseline" && cc -std=c11 -Wall -Wextra -Wpedantic -Werror *.c -o s3)
           done
-          cc -std=c11 -Wall -Wextra -Wpedantic -Werror *.c -o s3
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror s3main.c s3.c jobs.c -o s3
+      - name: Final-audit regressions
+        run: |
+          python3 -B tests/final_input.py ./s3
+          python3 -B tests/final_builtin_interrupt.py ./s3
+          python3 -B tests/final_smoke.py ./s3
       - name: Job-control commands and controlling-terminal acceptance
         run: |
           python3 -B tests/task8_jobs_commands.py ./s3

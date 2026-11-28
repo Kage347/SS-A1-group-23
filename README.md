@@ -1,10 +1,27 @@
-# s3 · Foreground and background job control
+# s3 · A Unix shell in C
 
-`s3` is a Unix shell written in C for a paired Software Systems assignment at Imperial College London. This personal branch is an AI-written study reference for foreground and background job control, built on the reviewed globbing implementation. The lecturer supplied the scaffold and examples. Hanns Lim implemented the original foreground commands and file redirection. The later implementations of directory changes, pipelines, batches, subshells, combined redirection and globbing are also AI-written study references. [Assignment §8](https://sarimbaig01.github.io/elec50014/Docs/Assignment1.html#p8) · [Hanns’s implementation](https://github.com/Kage347/SS-A1-group-23/commit/5caf45f4db22727152ff443a6cd8f7b3d04ed9e6) · [Reviewed globbing baseline](https://github.com/Kage347/SS-A1-group-23/commit/ca28b03c92089f1555b602344493ea06e7295097)
+`s3` is a Unix shell for a paired Software Systems assignment at Imperial College London. This personal branch is an AI-written study reference. The lecturer supplied the scaffold and examples. Hanns Lim implemented the original foreground commands and file redirection. The later core implementations, extensions and final corrections here are AI-written. [Assignment brief](https://sarimbaig01.github.io/elec50014/Docs/Assignment1.html#intro) · [Hanns’s implementation](https://github.com/Kage347/SS-A1-group-23/commit/5caf45f4db22727152ff443a6cd8f7b3d04ed9e6) · [Audited parent](https://github.com/Kage347/SS-A1-group-23/commit/5d86a68ce5c0f2228acd26a3e82a936d4fd13f0f)
+
+## Assignment index
+
+Each linked script runs from the checkout with `python3 -B tests/<script>.py ./s3` after building. The scripts create their own fixtures. To try the lecturer’s original examples, save the supplied [phrases.txt](https://raw.githubusercontent.com/sarimbaig01/elec50014/main/txt/phrases.txt) as `txt/phrases.txt`.
+
+| Section | Behaviour | Runnable evidence |
+| --- | --- | --- |
+| 1 · Basic commands | External programs, arguments and shell exit | [Task 1–2 checks](tests/task12_reconstructed.py) |
+| 2 · Redirection | Input, overwrite and append | [Task 1–2 checks](tests/task12_reconstructed.py) |
+| 3 · Directory changes | Physical cwd in the prompt, `cd`, `cd -` | [Directory and prompt checks](tests/task3_reference.py) |
+| 4 · Pipes | Concurrent stages and EOF | [Pipeline checks](tests/task4_pipes.py) |
+| 5 · Batches | Left-to-right items with a wait for every pipeline stage | [Batch checks](tests/task5_batches.py) |
+| 6 · Subshells | A group can change directory or exit locally | [Subshell checks](tests/task6_subshells.py) |
+| 7 · Nested subshells | Each enclosing shell resumes at its own closing parenthesis | [Nested-group checks](tests/task7_nested.py) |
+| 8 · Combined redirection | Input and output on one stage, in either order | [Redirection checks](tests/task8_redirection.py) |
+| 8 · Filename globbing | Quote-aware `*` and `?` preserve argument boundaries | [Globbing checks](tests/task8_globbing.py) |
+| 8 · Job control | Foreground and background pipelines, `jobs`, `fg` and `bg` | [Controlling-terminal checks](tests/task8_jobs_pty.py) |
 
 ## Try job control in a terminal
 
-From the checkout on macOS or Linux, build and start a fresh interactive shell.
+From the checkout on macOS or Linux, the lecturer’s build command is `gcc *.c -o s3`. For the strict C11 build and an interactive session, run the following commands.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror s3main.c s3.c jobs.c -o s3
@@ -76,7 +93,7 @@ Each stage accepts one input file (`<`) and one output file (`>` truncates, `>>`
 
 The shell checks the whole pipeline, including group bodies, before opening its files. Missing filenames and repeated redirections for the same stream are syntax errors. Within each stage, files open from left to right. If `missing` does not exist, `touch ran < missing > saved` leaves `saved` alone. With `touch ran > saved < missing`, the shell creates or truncates `saved` first. Both commands stop before `touch` runs.
 
-Files override the corresponding pipe connections on a stage. A parenthesised group takes its redirections after its closing parenthesis. For a standalone `cd` or `exit`, the shell opens the files before running the built-in. Relative filenames on `cd` resolve in the directory being left, and subsequent commands use the shell’s original streams.
+Files override the corresponding pipe connections on a stage. A parenthesised group takes its redirections after its closing parenthesis. For a standalone `cd` or `exit`, the shell opens the files before running the built-in. Relative filenames on `cd` resolve in the directory being left, and subsequent commands use the shell’s original streams. In an interactive shell, Ctrl-C cancels a built-in waiting for a FIFO peer during redirection and restores its original streams. Files already created or truncated keep those changes.
 
 ## How a group runs
 
@@ -101,6 +118,9 @@ For `yes | (cat) | head -n 1; echo after`, the outer shell starts three stages. 
 Use Python 3 and an ordinary user account for the permissions suite. The tests create temporary fixtures. The job-control terminal suite starts its own controlling PTY and sends the terminal’s stop and interrupt characters. The 13 Task 1–2 checks reconstruct the original audit. The Task 5 lecturer example needs `tac` or `gtac` on `PATH`.
 
 ```sh
+python3 -B tests/final_input.py ./s3
+python3 -B tests/final_builtin_interrupt.py ./s3
+python3 -B tests/final_smoke.py ./s3
 python3 -B tests/task8_jobs_pty.py ./s3
 python3 -B tests/task8_partial_stop.py ./s3
 python3 -B tests/task8_jobs_commands.py ./s3
@@ -120,4 +140,6 @@ python3 -B tests/task12_reconstructed.py ./s3
 
 A group occupies one stage. Multiple sibling groups can share a command line. Parentheses inside single or double quotes are literal characters. An empty group does nothing. Unmatched parentheses produce a diagnostic. Nesting depth is limited by the input length and available OS resources. Earlier completed batch items keep their effects.
 
-The command line uses a 1,024-byte buffer, with up to 127 tokens per simple command, including redirection operators and their filenames. After globbing, a simple command may pass up to 127 arguments, counting the command name, fixed arguments and matches together. Exceeding that limit produces a diagnostic before the command opens its redirection files. Leading, repeated and trailing semicolons are allowed. Brace and variable expansion, backslash escape syntax and conditional `&&` or `||` execution are outside this reference.
+A command line accepts up to 1,023 bytes, excluding the newline. The input loop waits for a newline or EOF before running the command. It discards an oversized line through its terminator, issues one diagnostic and can read the next line. The same byte limit applies to the command argument in `s3 -c`.
+
+Each simple command accepts up to 127 tokens, including redirection operators and their filenames. After globbing, a simple command may pass up to 127 arguments, counting the command name, fixed arguments and matches together. Exceeding that limit produces a diagnostic before the command opens its redirection files. Leading, repeated and trailing semicolons are allowed. Brace and variable expansion, backslash escape syntax and conditional `&&` or `||` execution are outside this reference.
