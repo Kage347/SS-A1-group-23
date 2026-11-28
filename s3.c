@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "s3.h"
+#include <glob.h>
 #include <limits.h>
 
 #ifdef __APPLE__
@@ -95,47 +96,79 @@ typedef struct {
     WordKind kind;
 } Word;
 
-// Remove quotes in place, retaining whether an angle bracket was shell syntax.
+// Split on unquoted whitespace. Keep each word's quotes until its role is known.
 static Word next_word(char **cursor)
 {
-    char *input = *cursor + strspn(*cursor, " \t");
-    if (*input == '\0') {
+    char *word = *cursor + strspn(*cursor, " \t");
+    if (*word == '\0') {
         return (Word){NULL, ARGUMENT};
     }
-    char *word = input;
-    char *out = word;
+    char *end = word;
     bool has_operator = false;
-    bool quoted = false;
-    while (*input != '\0' && *input != ' ' && *input != '\t') {
-        if (*input == '\'' || *input == '"') {
-            char quote = *input++;
-            quoted = true;
-            while (*input != quote) {  // run_batch has already matched the quotes.
-                *out++ = *input++;
-            }
-            input++;
+    while (*end != '\0' && *end != ' ' && *end != '\t') {
+        if (*end == '\'' || *end == '"') {
+            end = strchr(end + 1, *end) + 1;  // run_batch has matched the quotes.
         } else {
-            if (*input == '<' || *input == '>') {
+            if (*end == '<' || *end == '>') {
                 has_operator = true;
             }
-            *out++ = *input++;
+            end++;
         }
     }
-    *cursor = *input == '\0' ? input : input + 1;
-    *out = '\0';
+    *cursor = end;
+    if (*end != '\0') {
+        *end = '\0';
+        *cursor = end + 1;
+    }
     WordKind kind = ARGUMENT;
     if (has_operator) {
-        if (!quoted && strcmp(word, "<") == 0) {
+        if (strcmp(word, "<") == 0) {
             kind = INPUT_FILE;
-        } else if (!quoted && strcmp(word, ">") == 0) {
+        } else if (strcmp(word, ">") == 0) {
             kind = OUTPUT_FILE;
-        } else if (!quoted && strcmp(word, ">>") == 0) {
+        } else if (strcmp(word, ">>") == 0) {
             kind = APPEND_FILE;
         } else {
             kind = INVALID_OPERATOR;
         }
     }
     return (Word){word, kind};
+}
+
+// Unquote text in place. If requested, also build the pattern for glob(3).
+// Every literal byte needs at most one escape in the pattern.
+static bool unquote_word(char *text, char *pattern)
+{
+    char *out = text;
+    char quote = '\0';
+    bool active = false;
+    for (const char *p = text; *p != '\0'; p++) {
+        char c = *p;
+        if (quote == '\0' && (c == '\'' || c == '"')) {
+            quote = c;
+            continue;
+        }
+        if (c == quote) {
+            quote = '\0';
+            continue;
+        }
+        bool wildcard = c == '*' || c == '?';
+        if (wildcard && quote == '\0') {
+            active = true;
+        }
+        if (pattern != NULL) {
+            if ((wildcard && quote != '\0') || c == '[' || c == ']' || c == '\\') {
+                *pattern++ = '\\';
+            }
+            *pattern++ = c;
+        }
+        *out++ = c;
+    }
+    *out = '\0';
+    if (pattern != NULL) {
+        *pattern = '\0';
+    }
+    return active;
 }
 
 static bool add_redirection(Stage *stage, WordKind kind, Word filename)
@@ -155,6 +188,7 @@ static bool add_redirection(Stage *stage, WordKind kind, Word filename)
     if (stream == STDOUT_FILENO) {
         flags = O_WRONLY | O_CREAT | (kind == APPEND_FILE ? O_APPEND : O_TRUNC);
     }
+    unquote_word(filename.text, NULL);
     stage->redirections[stage->redirection_count++] = (Redirection){filename.text, stream, flags};
     return true;
 }
@@ -201,6 +235,78 @@ bool parse_stage(StageText input, Stage *stage, bool standalone)
         return standalone;
     }
 
+    stage->kind = EXTERNAL_COMMAND;
+    return true;
+}
+
+struct GlobMatches {
+    glob_t paths;
+    struct GlobMatches *next;
+};
+
+void free_stage_matches(Stage *stage)
+{
+    while (stage->matches != NULL) {
+        struct GlobMatches *set = stage->matches;
+        stage->matches = set->next;
+        globfree(&set->paths);
+        free(set);
+    }
+}
+
+static bool append_arguments(Stage *stage, char *const values[], size_t count)
+{
+    if (count > (size_t)(MAX_ARGS - 1 - stage->argsc)) {
+        fputs("s3: too many arguments after pathname expansion\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        stage->args[stage->argsc++] = values[i];
+    }
+    return true;
+}
+
+static bool expand_word(Stage *stage, char *text)
+{
+    char pattern[2 * MAX_LINE];
+    if (!unquote_word(text, pattern)) {
+        return append_arguments(stage, &text, 1);
+    }
+
+    // Each original pattern owns a sorted result. Keep the strings alive through exec.
+    struct GlobMatches *set = calloc(1, sizeof *set);
+    if (set == NULL) {
+        perror("s3: pathname expansion");
+        return false;
+    }
+    set->next = stage->matches;
+    stage->matches = set;
+    int result = glob(pattern, 0, NULL, &set->paths);
+    if (result == GLOB_NOMATCH) {
+        return append_arguments(stage, &text, 1);
+    }
+    if (result != 0) {
+        fprintf(stderr, "s3: pathname expansion failed for %s\n", text);
+        return false;
+    }
+    return append_arguments(stage, set->paths.gl_pathv, set->paths.gl_pathc);
+}
+
+bool expand_stage_arguments(Stage *stage)
+{
+    if (stage->kind == SUBSHELL) {
+        return true;  // Its child expands the raw body in its own working directory.
+    }
+    char *original[MAX_ARGS];
+    int count = stage->argsc;
+    memcpy(original, stage->args, (size_t)count * sizeof *original);
+    stage->argsc = 0;
+    for (int i = 0; i < count; i++) {
+        if (!expand_word(stage, original[i])) {
+            return false;
+        }
+    }
+    stage->args[stage->argsc] = NULL;
     const char *name = stage->args[0];
     if (strcmp(name, "cd") == 0) {
         stage->kind = BUILTIN_CD;

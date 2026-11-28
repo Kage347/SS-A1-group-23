@@ -45,6 +45,7 @@ typedef struct {
 typedef struct {
     char *args[MAX_ARGS];
     int argsc;
+    struct GlobMatches *matches;  // Owns glob results referenced by args.
     enum { EXTERNAL_COMMAND, BUILTIN_CD, BUILTIN_EXIT, SUBSHELL } kind;
     Redirection redirections[2];  // One per stream, in source order.
     size_t redirection_count;
@@ -56,6 +57,8 @@ void construct_shell_prompt(void);
 int open_current_directory(void);
 int run_cd(char *args[], int argsc, int *previous_fd);
 bool parse_stage(StageText input, Stage *stage, bool standalone);
+bool expand_stage_arguments(Stage *stage);
+void free_stage_matches(Stage *stage);
 bool connect_stream(int fd, int stream);
 int run_parent_builtin(Stage *stage, int *previous_fd);
 bool init_shell_executable(void);

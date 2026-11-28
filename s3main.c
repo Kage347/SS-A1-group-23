@@ -1,4 +1,5 @@
 #include "s3.h"
+#include <locale.h>
 
 static int wait_for_stages(const Stage stages[], size_t started)
 {
@@ -156,12 +157,21 @@ static int run_item(StageText stage_text[], size_t count, int *previous_fd)
             }
         }
     }
+    // Expand all stages before opening files or starting any part of the pipeline.
+    for (size_t i = 0; previous_fd != NULL && status == 0 && i < count; i++) {
+        if (!expand_stage_arguments(&stages[i])) {
+            status = 1;
+        }
+    }
     if (status == 0 && previous_fd != NULL) {
         if (count == 1 && (stages[0].kind == BUILTIN_CD || stages[0].kind == BUILTIN_EXIT)) {
             status = run_parent_builtin(&stages[0], previous_fd);
         } else {
             status = launch_pipeline(stages, count, *previous_fd);
         }
+    }
+    for (size_t i = 0; i < count; i++) {
+        free_stage_matches(&stages[i]);
     }
     free(stages);
     return status;
@@ -240,6 +250,8 @@ static int run_batch(char *line, int *previous_fd, StageText stages[])
 
 int main(int argc, char *argv[])
 {
+    setlocale(LC_COLLATE, "");
+    setlocale(LC_CTYPE, "");
     char line[MAX_LINE];
     StageText stages[MAX_LINE];  // Each stage boundary consumes a character in the line.
     int previous_fd;

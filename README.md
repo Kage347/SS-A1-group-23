@@ -1,15 +1,43 @@
-# s3 · Combined input and output redirection
+# s3 · Quote-aware filename globbing
 
-`s3` is a Unix shell written in C for a paired Software Systems assignment at Imperial College London. This personal branch is an AI-written study reference for the combined-redirection extension in Task 8. The lecturer supplied the scaffold and examples. Hanns Lim implemented the original foreground commands and file redirection. This extension builds on the reviewed AI-written references for directory changes, pipelines, batches and nested subshells. [Assignment §8](https://sarimbaig01.github.io/elec50014/Docs/Assignment1.html#p8) · [Hanns’s implementation](https://github.com/Kage347/SS-A1-group-23/commit/5caf45f4db22727152ff443a6cd8f7b3d04ed9e6) · [Task 7 baseline](https://github.com/Kage347/SS-A1-group-23/commit/5b66af82950ac2bd50018dfec18c902003d49cc3)
+`s3` is a Unix shell written in C for a paired Software Systems assignment at Imperial College London. This personal branch is an AI-written study reference for filename globbing, the second Section 8 extension. The lecturer supplied the scaffold and examples. Hanns Lim implemented the original foreground commands and file redirection. This extension builds on the reviewed AI-written references for directory changes, pipelines, batches, nested subshells and combined input/output redirection. [Assignment §8](https://sarimbaig01.github.io/elec50014/Docs/Assignment1.html#p8) · [Hanns’s implementation](https://github.com/Kage347/SS-A1-group-23/commit/5caf45f4db22727152ff443a6cd8f7b3d04ed9e6) · [Combined-redirection baseline](https://github.com/Kage347/SS-A1-group-23/commit/129ce4b47bf2f66e8c1354b55302d839ebb7efd8)
 
 ## Build and try it
 
-Run the lecturer’s `sort < unsorted.txt > sorted.txt` example from a temporary directory. Start these commands in the checkout in your normal shell on macOS or Linux.
+Start in the checkout on macOS or Linux. The outer single quotes pass the command string intact to `s3 -c`, so the wildcard expansion happens in `s3`.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror *.c -o s3
 shell="$PWD/s3"
-fixture=$(mktemp -d "${TMPDIR:-/tmp}/s3-sort.XXXXXX")
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/s3-glob.XXXXXX")
+touch "$fixture/raw*1.txt" "$fixture/raw*2.txt" "$fixture/rawX1.txt" "$fixture/raw*12.txt"
+(cd "$fixture" && LC_ALL=C "$shell" -c 'printf "<%s>\n" "raw*"?.txt "*.txt" none-?.zzz')
+```
+
+Each line of stdout shows one argument between angle brackets.
+
+```text
+<raw*1.txt>
+<raw*2.txt>
+<*.txt>
+<none-?.zzz>
+```
+
+The quoted star in `"raw*"?.txt` matches an actual star in the name. The unquoted question mark matches one character, so the two-digit suffix in `raw*12.txt` is too long.
+
+## Filename expansion
+
+- In a command name or argument, including an argument to `cd`, an unquoted `*` matches zero or more characters and an unquoted `?` matches one. A wildcard stays within its path component. Matching a leading dot requires a literal dot at the start of that component. For example, `logs/*/run?.txt` skips hidden directories under `logs`.
+- Single and double quotes protect just the characters they enclose. Brackets and backslashes are literal characters. A pattern with no matches contributes its original word after quote removal.
+- Each word expands in place. Its matches are sorted (the examples use `LC_ALL=C`). Separate words retain their order and may contribute the same pathname twice. Each matched pathname stays one argument, including embedded spaces, quotes or shell punctuation.
+- Expansion happens when the command is about to run. Earlier `cd` and file creation in the same batch or subshell affect its matches. Syntax checking a group body leaves lookup to the executing shell.
+- Redirection targets remain literal. In `echo mark > *.log`, the destination is a file named `*.log`, regardless of other logs in the directory.
+
+## Combined redirection example
+
+Use the same shell and fixture to reproduce the lecturer’s example.
+
+```sh
 printf '%s\n' pear Apple apple Apple > "$fixture/unsorted.txt"
 printf '%s\n' 'This longer line should disappear completely.' > "$fixture/sorted.txt"
 printf '%s\n' Apple Apple apple pear > "$fixture/expected.txt"
@@ -50,6 +78,7 @@ For `yes | (cat) | head -n 1; echo after`, the outer shell starts three stages. 
 Use Python 3 and an ordinary user account for the permissions suite. The tests create temporary fixtures. The Task 5 lecturer example needs `tac` or `gtac` on `PATH`.
 
 ```sh
+python3 -B tests/task8_globbing.py ./s3
 python3 -B tests/task8_redirection.py ./s3
 python3 -B tests/task7_nested.py ./s3
 python3 -B tests/task6_subshells.py ./s3
@@ -65,4 +94,4 @@ python3 -B tests/task12_reconstructed.py ./s3
 
 A group occupies one stage. Multiple sibling groups can share a command line. Parentheses inside single or double quotes are literal characters. An empty group does nothing. Unmatched parentheses produce a diagnostic. Nesting depth is limited by the input length and available OS resources. Earlier completed batch items keep their effects.
 
-The command line uses a 1,024-byte buffer, with up to 127 tokens per simple command, including redirection operators and their filenames. Leading, repeated and trailing semicolons are allowed. Quoting groups literal text. Backslash escapes, expansions and job control are outside this reference.
+The command line uses a 1,024-byte buffer, with up to 127 tokens per simple command, including redirection operators and their filenames. After globbing, a simple command may pass up to 127 arguments, counting the command name, fixed arguments and matches together. Exceeding that limit produces a diagnostic before the command opens its redirection files. Leading, repeated and trailing semicolons are allowed. Brace and variable expansion, backslash escape syntax and job control are outside this reference.
