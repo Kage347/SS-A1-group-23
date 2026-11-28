@@ -68,6 +68,11 @@ def foreground_reader(t, command, reference_sh=False):
     job_id, pid = launch_background(t, command)
     t.until(lambda: t.process_state(pid) == "T", "background reader stops on tty input")
     assert t.fg_group() == t.shell_pgid
+    if command == "cat":
+        executable = t.executable(pid).resolve()
+        expected = Path(shutil.which("cat", path=os.defpath)).resolve()
+        assert executable == expected, (executable, expected)
+        print(f"{'/bin/sh -i' if reference_sh else 's3'}: stopped cat executable {executable}")
     error = b"cat: stdin: Interrupted system call"
     if reference_sh:
         assert b"Stopped" in t.job("jobs")

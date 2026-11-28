@@ -24,7 +24,7 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror s3main.c s3.c jobs.c -o s3
 - In `s3 -c`, piped sessions and nested shells, `&` and `jobs` work with a local job table. The first stage of a background pipeline reads from `/dev/null` unless given an input redirection. `fg` and `bg` require the top-level interactive shell to have a controlling terminal. A background `cd` or `exit` affects only its job.
 - At `exit` or EOF, the shell sends its active jobs `SIGHUP` and `SIGCONT`, so stopped jobs can handle the hangup. It reaps its direct children and kills any that outlast the shutdown grace period. [Job states and terminal handoff](jobs.c)
 
-On macOS 26.1, both Apple `/bin/cat` and Homebrew GNU `gcat` exited with `Interrupted system call` after a background terminal read stopped them and `fg` resumed them. The same Apple `cat` diagnostic occurred under Bash. On that system, `/usr/bin/perl -pe '' &` provides a line copier that continues reading after `fg`. Press Ctrl-D on an empty line to finish.
+On macOS 15 and 26.1, `/bin/cat &` stops on its terminal read. After `fg`, Apple’s `cat` reports `Interrupted system call` under both `s3` and native `/bin/sh`. On these systems, try `/usr/bin/perl -pe '' &` for a line copier that continues reading after `fg`. Press Ctrl-D on an empty line to finish. On Ubuntu, the same exercise works with system `cat`.
 
 ## Try filename expansion
 

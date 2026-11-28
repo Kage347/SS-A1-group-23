@@ -47,8 +47,8 @@ def process_state(pid):
         return None
 
 
-def session_groups(sid):
-    """Discover even a misbehaving job's groups before timeout cleanup."""
+def session_processes(sid):
+    """Find live fixture processes even when the leader of their group has exited."""
     if sys.platform == "darwin":
         lib = ctypes.CDLL("/usr/lib/libproc.dylib")
         capacity = lib.proc_listallpids(None, 0) + 128
@@ -57,14 +57,14 @@ def session_groups(sid):
         candidates = pids[:count]
     else:
         candidates = (int(name) for name in os.listdir("/proc") if name.isdecimal())
-    groups = set()
+    processes = {}
     for pid in candidates:
         try:
             if pid > 0 and os.getsid(pid) == sid:
-                groups.add(os.getpgid(pid))
+                processes[pid] = os.getpgid(pid)
         except (ProcessLookupError, PermissionError):
             pass
-    return groups
+    return processes
 
 
 class Session:
@@ -72,6 +72,7 @@ class Session:
 
     def __init__(self, binary, cwd, timeout, reference_sh=False):
         self.cwd = cwd
+        self.reference_sh = reference_sh
         self.timeout = timeout
         self.groups = set()
         self.returncode = None
@@ -85,7 +86,8 @@ class Session:
                 attrs = termios.tcgetattr(0)
                 attrs[3] |= termios.ECHO | termios.ICANON | termios.ISIG
                 termios.tcsetattr(0, termios.TCSANOW, attrs)
-                os.environ.update(LC_ALL="C", HOME=str(cwd))
+                os.environ.update(LC_ALL="C", HOME=str(cwd),
+                                  PATH=os.defpath + os.pathsep + os.environ.get("PATH", ""))
                 if reference_sh:
                     os.environ.update(PS1=f"[{cwd} s3]$ ", ENV="/dev/null")
                     os.execv("/bin/sh", ["sh", "-i"])
@@ -99,6 +101,16 @@ class Session:
         assert os.getsid(self.pid) == self.pid
         assert os.getpgid(self.pid) == self.fg_group() == self.shell_pgid
         assert termios.tcgetattr(self.master)[3] & termios.ISIG
+
+    @staticmethod
+    def executable(pid):
+        if sys.platform == "darwin":
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            path = ctypes.create_string_buffer(4096)
+            if lib.proc_pidpath(pid, path, len(path)) <= 0:
+                raise OSError(ctypes.get_errno(), f"proc_pidpath({pid})")
+            return Path(os.fsdecode(path.value)).resolve()
+        return Path(f"/proc/{pid}/exe").resolve(strict=True)
 
     def register(self, pgid):
         assert pgid > 1 and pgid != os.getpgrp(), pgid
@@ -148,34 +160,48 @@ class Session:
         self.until(finished, "original shell exit")
         return self.returncode
 
-    def cleanup(self):
-        # Group IDs are recyclable. Signal only groups still in this fixture's session;
-        # scanning all members also finds a group whose leader has already exited.
-        groups = session_groups(self.pid)
-        for group in self.groups:
-            try:
-                if os.getsid(group) == self.pid:
-                    groups.add(group)
-            except ProcessLookupError:
-                pass
-        # Stop the shell launching further stages, then kill all known fixture groups.
+    def finish(self):
         if self.returncode is None:
-            try:
-                os.kill(self.pid, signal.SIGSTOP)
-            except ProcessLookupError:
-                pass
-        groups |= session_groups(self.pid)
-        assert os.getpgrp() not in groups
+            # Let the shell reap its own jobs. The native comparison's last cat may
+            # have returned nonzero, so request an explicit success status there.
+            self.line("exit 0" if self.reference_sh else "exit")
+            assert self.wait_exit() == 0
+
+    def cleanup(self):
         try:
+            # On timeout freeze the shell before collecting groups so it cannot
+            # start another pipeline during cleanup.
+            if self.returncode is None:
+                try:
+                    os.kill(self.pid, signal.SIGSTOP)
+                except ProcessLookupError:
+                    pass
+            processes = session_processes(self.pid)
+            groups = set(processes.values())
+            for group in self.groups:
+                try:
+                    if os.getsid(group) == self.pid:
+                        groups.add(group)
+                except ProcessLookupError:
+                    pass
+            assert os.getpgrp() not in groups
             for group in groups:
                 try:
                     os.killpg(group, signal.SIGKILL)
                 except ProcessLookupError:
-                    pass
+                    continue
+                except PermissionError:
+                    # Darwin may reject a group signal during exit. Retry using
+                    # positive PIDs only for members still in this fixture's session.
+                    for pid, member_group in session_processes(self.pid).items():
+                        if member_group == group:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
             self.wait_exit()
         finally:
             os.close(self.master)
-
 
 def members(t, *names):
     result = []
@@ -293,6 +319,7 @@ def main():
             try:
                 tty.start()
                 yield tty
+                tty.finish()
             finally:
                 tty.cleanup()
         foreground(session)
