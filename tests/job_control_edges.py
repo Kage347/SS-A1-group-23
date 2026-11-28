@@ -68,10 +68,15 @@ def foreground_reader(t, command, reference_sh=False):
     job_id, pid = launch_background(t, command)
     t.until(lambda: t.process_state(pid) == "T", "background reader stops on tty input")
     assert t.fg_group() == t.shell_pgid
+    error = b"cat: stdin: Interrupted system call"
     if reference_sh:
         assert b"Stopped" in t.job("jobs")
-    else:
-        listed(t, job_id, "Stopped")
+        # Reproduce the interruption before offering any input: readline can
+        # echo typed bytes into the middle of native cat's diagnostic.
+        assert error in t.job(f"fg %{job_id}").splitlines()
+        assert t.process_state(pid) is None and t.fg_group() == t.shell_pgid
+        return False
+    listed(t, job_id, "Stopped")
     # Suppress the line discipline's copy, so the observed bytes came from the reader.
     attrs = termios.tcgetattr(t.master)
     attrs[3] &= ~termios.ECHO
@@ -84,7 +89,6 @@ def foreground_reader(t, command, reference_sh=False):
     if t.fg_group() == pid:
         t.send(marker + b"\n")
     data = bytearray()
-    error = b"cat: stdin: Interrupted system call"
     deadline = time.monotonic() + t.timeout
     while True:
         remaining = deadline - time.monotonic()
