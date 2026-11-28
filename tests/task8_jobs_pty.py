@@ -281,6 +281,33 @@ def foreground(session):
         assert t.fg_group() == t.shell_pgid
 
 
+def one_resume_per_fg(session):
+    with session("repeat-stop") as t:
+        t.job("./py probe.py stop-twice twice")
+        ((pid, pgid),) = members(t, "twice")
+        rows = listing(t)
+        assert len(rows) == 1 and rows[0][1] == "Stopped", rows
+        assert t.process_state(pid) == "T" and t.fg_group() == t.shell_pgid
+        job_id = rows[0][0]
+        t.line(f"fg %{job_id}")
+        record = t.cwd / "twice.foreground"
+        t.until(record.exists, "helper resumed in foreground")
+        assert tuple(map(int, record.read_text().split())) == (pid, pgid, pgid)
+        assert t.fg_group() == pgid
+        # The helper raises SIGTTIN only after both sides observed the handoff.
+        (t.cwd / "release-twice").touch()
+        first_fg = t.prompt()
+        assert b"DONE" not in first_fg.splitlines(), first_fg
+        assert t.process_state(pid) == "T" and t.fg_group() == t.shell_pgid
+        assert listing(t) == [(job_id, "Stopped")]
+        second_fg = t.job(f"fg %{job_id}")
+        assert second_fg.splitlines().count(b"DONE") == 1, second_fg
+        assert t.process_state(pid) is None and t.fg_group() == t.shell_pgid
+        assert listing(t) == []
+        print(f"fg %{job_id} handed tty to {pgid}; helper {pid} stopped again; "
+              "only the second fg printed DONE")
+
+
 def last_stage_exits(session):
     with session("early-exit") as t:
         job_id, pgid = launch_background(t, "./py probe.py gate first | ./py probe.py finish final")
@@ -343,8 +370,9 @@ def main():
                 tty.cleanup()
         foreground(session)
         last_stage_exits(session)
+        one_resume_per_fg(session)
         run_edges(session)
-    print("PASS: 6 controlling-PTY scenarios")
+    print("PASS: 8 controlling-PTY scenarios")
 
 
 if __name__ == "__main__":

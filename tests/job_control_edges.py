@@ -64,6 +64,16 @@ def mode_restore(session):
               "fg restored helper modes and tty ownership; shell modes restored on exit")
 
 
+def stty_changes(session):
+    with session("stty") as t:
+        assert termios.tcgetattr(t.master)[3] & termios.ECHO
+        t.job("/bin/stty -echo")
+        assert not (termios.tcgetattr(t.master)[3] & termios.ECHO), "stty -echo left ECHO enabled"
+        t.job("/bin/stty echo")
+        assert termios.tcgetattr(t.master)[3] & termios.ECHO, "stty echo left ECHO disabled"
+        print("stty: terminal ECHO changed on -> off -> on across prompts")
+
+
 def foreground_reader(t, command, reference_sh=False):
     job_id, pid = launch_background(t, command)
     t.until(lambda: t.process_state(pid) == "T", "background reader stops on tty input")
@@ -149,6 +159,7 @@ def shutdown(session, eof):
 
 def run_edges(session):
     mode_restore(session)
+    stty_changes(session)
     background_read(session)
     shutdown(session, eof=False)
     shutdown(session, eof=True)

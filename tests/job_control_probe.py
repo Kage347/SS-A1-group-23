@@ -33,6 +33,15 @@ def main():
     elif role == "stopped":
         os.kill(os.getpid(), signal.SIGSTOP)
         publish(name + ".continued", "continued")
+    elif role == "stop-twice":
+        os.kill(os.getpid(), signal.SIGSTOP)
+        foreground = os.tcgetpgrp(0)
+        assert foreground == os.getpgrp()
+        publish(name + ".foreground", f"{os.getpid()} {os.getpgrp()} {foreground}")
+        await_file("release-" + name)
+        os.kill(os.getpid(), signal.SIGTTIN)
+        print("DONE", flush=True)
+        return
     elif role == "gate":
         # Confirm the fg handoff from inside the surviving stage before opening its gate.
         while os.tcgetpgrp(sys.stderr.fileno()) != os.getpgrp():

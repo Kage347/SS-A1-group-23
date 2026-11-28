@@ -51,17 +51,22 @@ def helper(action, name):
 
 
 @contextmanager
-def shell(binary, root, command=None, fd_limit=None):
+def shell(binary, root, command=None, fd_limit=None, sigint=None):
     argv = [binary] if command is None else [binary, "-c", command]
 
-    def limit_descriptors():
-        _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (fd_limit, hard))
+    def configure_child():
+        if fd_limit is not None:
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (fd_limit, hard))
+        if sigint is not None:
+            signal.signal(signal.SIGINT, sigint)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
     process = subprocess.Popen(
         argv, cwd=root, start_new_session=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=dict(os.environ, LC_ALL="C"), preexec_fn=limit_descriptors if fd_limit else None,
+        env=dict(os.environ, LC_ALL="C"),
+        preexec_fn=configure_child if fd_limit is not None or sigint is not None else None,
     )
     try:
         yield process
@@ -122,6 +127,19 @@ def noninteractive_stdin(binary, root):
     with shell(binary, root, "./probe read background-data & ./probe wait background-data; cat") as p:
         equal(finish(p, payload), (payload, b""), "foreground stdin after an async command")
     equal((root / "background-data").read_bytes(), b"", "non-terminal background stdin")
+
+
+def inherited_sigint(binary, root):
+    probe = root / "interrupt-self"
+    probe.write_text('#!/bin/sh\nkill -INT "$$"\nprintf "survived\\n"\n')
+    probe.chmod(0o755)
+    observed = {}
+    for label, disposition in (("ignored", signal.SIG_IGN), ("default", signal.SIG_DFL)):
+        with shell(binary, root, "./interrupt-self", sigint=disposition) as process:
+            stdout, stderr = process.communicate(timeout=TIMEOUT)
+            observed[label] = (process.returncode, stdout, stderr)
+    equal(observed, {"ignored": (0, b"survived\n", b""), "default": (130, b"", b"")},
+          "noninteractive child inherits caller's SIGINT disposition")
 
 
 def terminal_builtins(binary, root):
@@ -216,8 +234,9 @@ def main():
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    cases = (quoted_and_globbed, builtins_and_list_separators, noninteractive_stdin, terminal_builtins,
-             nested_group_ownership, nested_background_shutdown, idle_piped_shell, partial_launch)
+    cases = (quoted_and_globbed, builtins_and_list_separators, noninteractive_stdin, inherited_sigint,
+             terminal_builtins, nested_group_ownership, nested_background_shutdown, idle_piped_shell,
+             partial_launch)
     with tempfile.TemporaryDirectory(prefix="s3-job-commands-") as temporary:
         for case in cases:
             directory = Path(temporary).resolve() / case.__name__
