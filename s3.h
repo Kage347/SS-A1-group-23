@@ -51,7 +51,7 @@ typedef struct {
     size_t redirection_count;
 } Stage;
 
-void read_command_line(char line[]);
+bool read_command_line(char line[]);
 void construct_shell_prompt(void);
 int open_current_directory(void);
 int run_cd(char *args[], int argsc, int *previous_fd);

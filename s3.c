@@ -3,6 +3,7 @@
 #include "jobs.h"
 #include <glob.h>
 #include <limits.h>
+#include <setjmp.h>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -74,12 +75,13 @@ int run_cd(char *args[], int argsc, int *previous_fd)
     return 0;
 }
 
-void read_command_line(char line[])
+bool read_command_line(char line[])
 {
     construct_shell_prompt();
     size_t length = 0;
-    // Read just this line: the next foreground program may consume the same stdin.
-    while (length + 1 < MAX_LINE) {
+    bool too_long = false;
+    // Leave the next foreground program's input unread, even on a pipe.
+    for (;;) {
         if (jobs_wait_for_input() < 0) {
             perror("s3: wait for input");
             exit(1);
@@ -99,9 +101,18 @@ void read_command_line(char line[])
         if (count == 0 || byte == '\n') {
             break;
         }
-        line[length++] = byte;
+        if (length < MAX_LINE - 1) {
+            line[length++] = byte;
+        } else {
+            too_long = true;  // Drain through newline or EOF before dispatching anything.
+        }
+    }
+    if (too_long) {
+        fputs("s3: command exceeds input limit\n", stderr);
+        return false;
     }
     line[length] = '\0';
+    return true;
 }
 
 typedef enum { ARGUMENT, INPUT_FILE, OUTPUT_FILE, APPEND_FILE, INVALID_OPERATOR } WordKind;
@@ -352,11 +363,53 @@ bool connect_stream(int fd, int stream)
     return result >= 0;
 }
 
-static bool apply_redirection(const Redirection *redirection)
+// Only the interactive parent installs this handler, for redirection setup alone.
+static volatile sig_atomic_t redirection_interrupted;
+static volatile sig_atomic_t opening_file;
+static sigjmp_buf open_recovery;
+
+static void interrupt_redirection(int sig)
 {
-    int fd = open(redirection->path, redirection->flags, 0644);
+    (void)sig;
+    redirection_interrupted = 1;
+    if (opening_file) {
+        opening_file = 0;
+        siglongjmp(open_recovery, 1);
+    }
+}
+
+static int open_for_interactive_builtin(const Redirection *redirection)
+{
+    // open() takes the lowest free fd. Reserve that slot so cancellation can
+    // close it even if SIGINT arrives just as a successful open returns.
+    int slot = dup(STDIN_FILENO);
+    if (slot < 0) {
+        return -1;
+    }
+    if (sigsetjmp(open_recovery, 1) == 0) {
+        opening_file = 1;
+        // A signal between redirections must also cancel the next blocking open.
+        if (!redirection_interrupted) {
+            close(slot);
+            int fd = open(redirection->path, redirection->flags, 0644);
+            opening_file = 0;
+            return fd;
+        }
+    }
+    opening_file = 0;
+    close(slot);
+    errno = EINTR;
+    return -1;
+}
+
+static bool apply_redirection(const Redirection *redirection, bool interruptible)
+{
+    int fd = interruptible ? open_for_interactive_builtin(redirection)
+                           : open(redirection->path, redirection->flags, 0644);
     if (fd < 0) {
-        fprintf(stderr, "s3: open: %s: %s\n", redirection->path, strerror(errno));
+        if (!interruptible || !redirection_interrupted) {
+            fprintf(stderr, "s3: open: %s: %s\n", redirection->path, strerror(errno));
+        }
         return false;
     }
     return connect_stream(fd, redirection->stream);
@@ -364,6 +417,17 @@ static bool apply_redirection(const Redirection *redirection)
 
 int run_parent_builtin(Stage *stage, int *previous_fd)
 {
+    bool interruptible = jobs_interactive() && stage->redirection_count > 0;
+    struct sigaction previous_action;
+    if (interruptible) {
+        struct sigaction action = {.sa_handler = interrupt_redirection};
+        sigemptyset(&action.sa_mask);
+        redirection_interrupted = 0;
+        if (sigaction(SIGINT, &action, &previous_action) < 0) {
+            perror("s3: catch redirection interrupt");
+            return 1;
+        }
+    }
     int backups[2];
     size_t saved = 0;
     for (size_t i = 0; i < stage->redirection_count; i++) {
@@ -374,7 +438,7 @@ int run_parent_builtin(Stage *stage, int *previous_fd)
             perror("s3: save stream");
             break;
         }
-        if (!apply_redirection(redirection)) {
+        if (!apply_redirection(redirection, interruptible)) {
             if (backup >= 0) {
                 close(backup);
             }
@@ -383,7 +447,20 @@ int run_parent_builtin(Stage *stage, int *previous_fd)
         backups[saved++] = backup;
     }
     int status = 1;
-    if (saved == stage->redirection_count) {
+    bool ready = saved == stage->redirection_count;
+    if (interruptible) {
+        // End the cancellation scope before cd changes cwd or fg hands off the tty.
+        if (sigaction(SIGINT, &previous_action, NULL) < 0) {
+            perror("s3: restore interrupt disposition");
+            ready = false;
+        }
+        if (redirection_interrupted) {
+            fputs("s3: redirection interrupted\n", stderr);
+            status = 128 + SIGINT;
+            ready = false;
+        }
+    }
+    if (ready) {
         if (stage->kind == BUILTIN_EXIT) {
             exit(0);
         }
@@ -502,7 +579,7 @@ _Noreturn void execute_child(Stage *stage, int previous_fd)
 {
     // File redirection overrides the pipe connection for that stream.
     for (size_t i = 0; i < stage->redirection_count; i++) {
-        if (!apply_redirection(&stage->redirections[i])) {
+        if (!apply_redirection(&stage->redirections[i], false)) {
             _exit(1);
         }
     }

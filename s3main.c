@@ -348,7 +348,8 @@ int main(int argc, char *argv[])
         return run_batch(command, &previous_fd, stages);
     }
     while (1) {
-        read_command_line(line);
-        run_batch(line, &previous_fd, stages);
+        if (read_command_line(line)) {
+            run_batch(line, &previous_fd, stages);
+        }
     }
 }
